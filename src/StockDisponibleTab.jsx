@@ -14,7 +14,7 @@ import {
   CartesianGrid, PieChart, Pie, Cell, Legend
 } from "recharts";
 
-const LOCAL_STORAGE_KEY = "cf_stock_disponible_units_v5";
+const LOCAL_STORAGE_KEY = "cf_stock_disponible_units_v6";
 
 const ESTADOS = [
   { id: "Disponible", label: "Disponible (SI)", color: "#10B981", bg: "#ECFDF5", border: "#A7F3D0" },
@@ -40,9 +40,10 @@ export default function StockDisponibleTab({
   // TC Referencia: Por defecto $1.550 (según planilla oficial Link 2027) o último del sistema
   const tcPorDefecto = useMemo(() => {
     if (tcList && tcList.length > 0) {
-      const sorted = [...tcList].sort((a, b) => b.fecha_corte.localeCompare(a.fecha_corte));
-      const val = Number(sorted[0].saldo_efectivo);
-      if (val > 0) return val;
+      const recientes = tcList
+        .filter(t => (t.fecha_corte || "") >= "2026-10-01" && Number(t.saldo_efectivo) > 0)
+        .sort((a, b) => b.fecha_corte.localeCompare(a.fecha_corte));
+      if (recientes.length > 0) return Number(recientes[0].saldo_efectivo);
     }
     return 1550; // TC exacto del Excel oficial
   }, [tcList]);
@@ -51,14 +52,19 @@ export default function StockDisponibleTab({
   const [moneda, setMoneda] = useState("USD"); // "USD" | "ARS"
   const [viewMode, setViewMode] = useState("unidades"); // "unidades" | "proyectos" | "graficos"
   
-  // Lista completa de unidades de los 9 proyectos (Disponibles SI + No Disponibles NO)
+  // Lista completa de unidades de los 11 proyectos (Disponibles SI + No Disponibles NO)
   const [unidades, setUnidades] = useState(() => {
     try {
       // Limpiar caches anteriores si existían
-      if (localStorage.getItem("cf_stock_disponible_units_v1")) localStorage.removeItem("cf_stock_disponible_units_v1");
-      if (localStorage.getItem("cf_stock_disponible_units_v2")) localStorage.removeItem("cf_stock_disponible_units_v2");
-      if (localStorage.getItem("cf_stock_disponible_units_v3")) localStorage.removeItem("cf_stock_disponible_units_v3");
-      if (localStorage.getItem("cf_stock_disponible_units_v4")) localStorage.removeItem("cf_stock_disponible_units_v4");
+      [
+        "cf_stock_disponible_units_v1",
+        "cf_stock_disponible_units_v2",
+        "cf_stock_disponible_units_v3",
+        "cf_stock_disponible_units_v4",
+        "cf_stock_disponible_units_v5"
+      ].forEach(k => {
+        if (localStorage.getItem(k)) localStorage.removeItem(k);
+      });
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
@@ -522,7 +528,7 @@ export default function StockDisponibleTab({
 
   // Restaurar inventario base
   const restaurarBase = () => {
-    if (window.confirm("¿Restaurar el inventario base oficial completo de los 9 proyectos Link Inversiones (689 unidades)?")) {
+    if (window.confirm("¿Restaurar el inventario base oficial completo de los 11 proyectos Link Inversiones (692 unidades)?")) {
       setUnidades(DEFAULT_STOCK_UNITS);
     }
   };
@@ -1299,7 +1305,9 @@ export default function StockDisponibleTab({
                                          u.proyecto.includes("Green") ? "#10B981" :
                                          u.proyecto.includes("Auria") ? "#D97706" :
                                          u.proyecto.includes("# 300") ? "#8B5CF6" :
-                                         u.proyecto.includes("Boulevard") ? "#EC4899" : "#64748B"
+                                         u.proyecto.includes("Boulevard") ? "#EC4899" :
+                                         u.proyecto.includes("Neuqu") ? "#0EA5E9" :
+                                         u.proyecto.includes("San Juan") ? "#F97316" : "#64748B"
                             }} />
                             <span>{u.proyecto}</span>
                           </div>
