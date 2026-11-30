@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import * as XLSX from "xlsx";
 
-const LOCAL_STORAGE_KEY = "cf_link_obras_curvas_v10";
+const LOCAL_STORAGE_KEY = "cf_link_obras_curvas_v11";
 
 export default function ProyectosTab({
   tcList = [],
@@ -40,13 +40,13 @@ export default function ProyectosTab({
   const [moneda, setMoneda] = useState("ARS"); // "ARS" | "USD"
   const [selectedProyId, setSelectedProyId] = useState("todos"); // "todos" o id
   const [viewTab, setViewTab] = useState("curva-s"); // "curva-s" | "mensual" | "comparativa" | "matriz" | "fichas"
-  const [filtroAnio, setFiltroAnio] = useState("todos"); // "todos" | "2025" | "2026" | "2027" | "2028-2029"
+  const [filtroAnio, setFiltroAnio] = useState("todos"); // "todos" | "pendiente" | "2025" | "2026" | "2027" | "2028-2029"
 
-  // Estado de proyectos persistible en localStorage (6 proyectos oficiales: DUO, T2, Corporativo, Green, Auria, + DUO)
+  // Estado de proyectos persistible en localStorage (7 proyectos oficiales: DUO, T2, Corporativo, Infra, Green, +DUO, Auria)
   const [proyectos, setProyectos] = useState(() => {
     try {
       // Limpiar versiones anteriores obsoletas
-      ["cf_link_obras_curvas_v5", "cf_link_obras_curvas_v6", "cf_link_obras_curvas_v7", "cf_link_obras_curvas_v8", "cf_link_obras_curvas_v9"].forEach(k => {
+      ["cf_link_obras_curvas_v5", "cf_link_obras_curvas_v6", "cf_link_obras_curvas_v7", "cf_link_obras_curvas_v8", "cf_link_obras_curvas_v9", "cf_link_obras_curvas_v10"].forEach(k => {
         try { localStorage.removeItem(k); } catch {}
       });
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -54,11 +54,10 @@ export default function ProyectosTab({
         const parsed = JSON.parse(saved);
         if (
           Array.isArray(parsed) &&
-          parsed.length === 6 &&
-          parsed.some(p => p.id === "duo" && p.duracion_meses === 1) &&
-          parsed.some(p => p.id === "300_corp" && p.duracion_meses === 2 && (p.costos_mensuales?.["2026-11"] || 0) > 100000000) &&
-          parsed.some(p => p.id === "300_t2_am" && p.duracion_meses === 2 && (p.costos_mensuales?.["2026-11"] || 0) > 100000000) &&
-          parsed.some(p => p.nombre.toLowerCase().includes("auria"))
+          parsed.length === 7 &&
+          parsed.some(p => p.id === "duo" && p.saldo_presupuesto === 1226223969) &&
+          parsed.some(p => p.id === "300_infra" && p.saldo_presupuesto === 794603972) &&
+          parsed.some(p => p.id === "mas_duo" && p.saldo_presupuesto === 8454372955)
         ) {
           return parsed;
         }
@@ -117,6 +116,7 @@ export default function ProyectosTab({
 
   // Lista de meses filtrados según selector de año
   const mesesFiltrados = useMemo(() => {
+    if (filtroAnio === "pendiente") return MESES_HORIZONTE.filter(m => m >= "2026-11");
     if (filtroAnio === "2025") return MESES_HORIZONTE.filter(m => m.startsWith("2025"));
     if (filtroAnio === "2026") return MESES_HORIZONTE.filter(m => m.startsWith("2026"));
     if (filtroAnio === "2027") return MESES_HORIZONTE.filter(m => m.startsWith("2027"));
@@ -278,15 +278,17 @@ export default function ProyectosTab({
         });
         return {
           "Obra": p.nombre,
+          "Tipo": p.tipo || "Propio",
           "Tipología": p.tipologia,
           "Estado": p.estado,
           "% Avance": (p.avance_pct || 0) + "%",
           "Presupuesto Total (ARS)": p.presupuesto_total,
           "Ejecutado (ARS)": p.ejecutado,
-          "Saldo Presupuesto (ARS)": p.saldo_presupuesto,
+          "Saldo Pendiente (ARS)": p.saldo_presupuesto,
           "Fecha Inicio": p.fecha_inicio_label || p.fecha_inicio,
-          "Fecha Entrega": p.fecha_fin_label || p.fecha_entrega,
-          "Duración (Meses)": p.duracion_meses,
+          "Fecha Entrega Pactada": p.fecha_fin_label || p.fecha_entrega,
+          "Plazo Restante (Meses)": p.duracion_meses,
+          "Desembolso Mensual Rest. (ARS)": Math.round((p.saldo_presupuesto || 0) / (p.duracion_meses || 1)),
           "Desembolso Período Filtrado (ARS)": sumaPeriodoArs,
           "Desembolso Período Filtrado (USD)": sumaPeriodoArs / (tcReferencia || 1550)
         };
@@ -300,6 +302,7 @@ export default function ProyectosTab({
         mesesFiltrados.forEach(m => sumaPeriodo += Number(p.costos_mensuales?.[m] || 0));
         const row = {
           "Obra": p.nombre,
+          "Tipo": p.tipo || "Propio",
           "% Avance": (p.avance_pct || 0) + "%",
           "Presupuesto Total": p.presupuesto_total,
           "Ejecutado": p.ejecutado,
@@ -647,6 +650,7 @@ export default function ProyectosTab({
             <div className="horizontal-scroll-menu" style={{ display: "inline-flex", background: "#F1F5F9", padding: 3, borderRadius: 8, overflowX: "auto", maxWidth: "100%", WebkitOverflowScrolling: "touch", gap: 2 }}>
               {[
                 { id: "todos", label: "2024-2029" },
+                { id: "pendiente", label: "Nov 26+ (Pendiente)" },
                 { id: "2025", label: "2025" },
                 { id: "2026", label: "2026" },
                 { id: "2027", label: "2027" },
@@ -870,7 +874,7 @@ export default function ProyectosTab({
           <div style={{ fontSize: 12, color: tokens.textMuted, marginTop: 4 }}>
             {proyectoActivo 
               ? `Hasta ${proyectoActivo.fecha_fin_label} (Corte hoy: nov-26)`
-              : `En ${metricas.cantMeses} meses (${filtroAnio === "todos" ? "2024-2029" : filtroAnio})`
+              : `En ${metricas.cantMeses} meses (${filtroAnio === "todos" ? "2024-2029" : filtroAnio === "pendiente" ? "Nov 26+" : filtroAnio})`
             }
           </div>
         </div>
@@ -1228,6 +1232,109 @@ export default function ProyectosTab({
             </div>
           </div>
 
+          {/* Cuadro de Saldos Pendientes & Nuevos Desembolsos Mensuales Recalculados (Corte nov-26) */}
+          <div style={{
+            background: tokens.surface,
+            borderRadius: 12,
+            border: `1px solid ${tokens.rule}`,
+            padding: 20,
+            boxShadow: "0 1px 3px rgba(0,0,0,0.04)"
+          }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
+              <div>
+                <h3 style={{ margin: 0, fontFamily: tokens.fontDisplay, fontSize: 17.5, fontWeight: 600, color: tokens.text }}>
+                  Nuevos Saldos de Obra &amp; Desembolsos Mensuales Restantes (Corte nov-26)
+                </h3>
+                <p style={{ margin: "3px 0 0 0", fontSize: 12.5, color: tokens.textMuted }}>
+                  Cálculo mensual recalculado sobre los nuevos saldos pendientes respetando las fechas de entrega pactadas.
+                </p>
+              </div>
+              <span style={{ fontSize: 12, fontWeight: 700, color: "#1D4ED8", background: "#EFF6FF", padding: "4px 10px", borderRadius: 6 }}>
+                Total Saldo Pendiente: {formatoMonto(resumenCartera.saldoTotal)}
+              </span>
+            </div>
+
+            <div className="table-scroll" style={{ overflowX: "auto", border: `1px solid ${tokens.ruleSoft}`, borderRadius: 8 }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                <thead>
+                  <tr style={{ background: "#F8FAFC", borderBottom: `1px solid ${tokens.rule}`, color: tokens.textMuted }}>
+                    <th style={{ textAlign: "left", padding: "9px 12px", fontWeight: 700 }}>Proyecto</th>
+                    <th style={{ textAlign: "center", padding: "9px 10px", fontWeight: 700 }}>Tipo</th>
+                    <th style={{ textAlign: "right", padding: "9px 12px", fontWeight: 700 }}>Saldo Pendiente</th>
+                    <th style={{ textAlign: "center", padding: "9px 10px", fontWeight: 700 }}>Entrega Pactada</th>
+                    <th style={{ textAlign: "center", padding: "9px 10px", fontWeight: 700 }}>Plazo Restante</th>
+                    <th style={{ textAlign: "right", padding: "9px 12px", fontWeight: 700, color: "#1D4ED8" }}>Nov 2026</th>
+                    <th style={{ textAlign: "right", padding: "9px 12px", fontWeight: 700, color: "#1D4ED8" }}>Dic 2026</th>
+                    <th style={{ textAlign: "right", padding: "9px 12px", fontWeight: 700, color: tokens.ink }}>Prom. Mensual Rest.</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {proyectos.map(p => {
+                    const nov26 = Number(p.costos_mensuales?.["2026-11"] || 0);
+                    const dic26 = Number(p.costos_mensuales?.["2026-12"] || 0);
+                    const promRest = (p.saldo_presupuesto || 0) / (p.duracion_meses || 1);
+                    const isSocios = (p.tipo || "Propio") === "Socios";
+                    return (
+                      <tr key={p.id} style={{ borderBottom: `1px solid ${tokens.ruleSoft}` }}>
+                        <td style={{ padding: "9px 12px", fontWeight: 700, color: tokens.text }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <span style={{ width: 8, height: 8, borderRadius: "50%", background: p.color }}></span>
+                            {p.nombre}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: "center", padding: "9px 10px" }}>
+                          <span style={{
+                            padding: "2px 8px",
+                            borderRadius: 10,
+                            fontSize: 11,
+                            fontWeight: 700,
+                            background: isSocios ? "#FEF3C7" : "#EFF6FF",
+                            color: isSocios ? "#B45309" : "#1D4ED8"
+                          }}>
+                            {p.tipo || "Propio"}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: "right", padding: "9px 12px", fontWeight: 700, color: tokens.ink }}>
+                          {formatoMonto(p.saldo_presupuesto)}
+                        </td>
+                        <td style={{ textAlign: "center", padding: "9px 10px", color: tokens.textMuted, fontWeight: 600 }}>
+                          {p.fecha_fin_label || p.fecha_fin}
+                        </td>
+                        <td style={{ textAlign: "center", padding: "9px 10px", fontWeight: 700, color: p.duracion_meses <= 2 ? "#B45309" : tokens.text }}>
+                          {p.duracion_meses} {p.duracion_meses === 1 ? "mes" : "meses"}
+                        </td>
+                        <td style={{ textAlign: "right", padding: "9px 12px", fontWeight: 600, color: nov26 > 0 ? "#1D4ED8" : "#CBD5E1" }}>
+                          {nov26 > 0 ? formatoMonto(nov26) : "—"}
+                        </td>
+                        <td style={{ textAlign: "right", padding: "9px 12px", fontWeight: 600, color: dic26 > 0 ? "#1D4ED8" : "#CBD5E1" }}>
+                          {dic26 > 0 ? formatoMonto(dic26) : "—"}
+                        </td>
+                        <td style={{ textAlign: "right", padding: "9px 12px", fontWeight: 700, color: tokens.text }}>
+                          {formatoMonto(promRest)} / mes
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  <tr style={{ background: "#EEF2FF", borderTop: `2px solid ${tokens.ink}`, fontWeight: 700 }}>
+                    <td colSpan={2} style={{ padding: "10px 12px", color: tokens.ink }}>TOTAL CONSOLIDADO ({proyectos.length} OBRAS)</td>
+                    <td style={{ textAlign: "right", padding: "10px 12px", color: tokens.ink }}>{formatoMonto(resumenCartera.saldoTotal)}</td>
+                    <td style={{ textAlign: "center", padding: "10px 10px", color: tokens.textMuted }}>nov-26 a nov-29</td>
+                    <td style={{ textAlign: "center", padding: "10px 10px", color: tokens.textMuted }}>—</td>
+                    <td style={{ textAlign: "right", padding: "10px 12px", color: "#1D4ED8" }}>
+                      {formatoMonto(proyectos.reduce((acc, p) => acc + Number(p.costos_mensuales?.["2026-11"] || 0), 0))}
+                    </td>
+                    <td style={{ textAlign: "right", padding: "10px 12px", color: "#1D4ED8" }}>
+                      {formatoMonto(proyectos.reduce((acc, p) => acc + Number(p.costos_mensuales?.["2026-12"] || 0), 0))}
+                    </td>
+                    <td style={{ textAlign: "right", padding: "10px 12px", color: tokens.ink }}>
+                      {formatoMonto(proyectos.reduce((acc, p) => acc + ((p.saldo_presupuesto || 0) / (p.duracion_meses || 1)), 0))} / mes
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           {/* Desglose por Rubros Constructivos (si hay proyecto activo) */}
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18 }}>
             <div style={{
@@ -1526,6 +1633,9 @@ export default function ProyectosTab({
                     Obra
                   </th>
                   <th style={{ textAlign: "center", padding: "12px 10px", fontWeight: 700, color: tokens.text, minWidth: 80 }}>
+                    Tipo
+                  </th>
+                  <th style={{ textAlign: "center", padding: "12px 10px", fontWeight: 700, color: tokens.text, minWidth: 80 }}>
                     % Avance
                   </th>
                   <th style={{ textAlign: "right", padding: "12px 10px", fontWeight: 700, color: tokens.text, minWidth: 125 }}>
@@ -1535,10 +1645,13 @@ export default function ProyectosTab({
                     Ejecutado
                   </th>
                   <th style={{ textAlign: "right", padding: "12px 10px", fontWeight: 700, color: tokens.ink, minWidth: 125 }}>
-                    Saldo Presupuesto
+                    Saldo Pendiente
                   </th>
                   <th style={{ textAlign: "center", padding: "12px 10px", fontWeight: 700, color: tokens.textMuted, minWidth: 105 }}>
                     Plazo
+                  </th>
+                  <th style={{ textAlign: "right", padding: "12px 10px", fontWeight: 700, color: "#1D4ED8", minWidth: 120 }}>
+                    Mensual Rest.
                   </th>
                   <th style={{ textAlign: "right", padding: "12px 12px", fontWeight: 700, color: "#4338CA", background: "#EEF2FF", minWidth: 125 }}>
                     Total Período ({moneda})
@@ -1580,6 +1693,19 @@ export default function ProyectosTab({
                         <span style={{
                           display: "inline-block",
                           padding: "2px 7px",
+                          borderRadius: 10,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          background: (p.tipo || "Propio") === "Socios" ? "#FEF3C7" : "#EFF6FF",
+                          color: (p.tipo || "Propio") === "Socios" ? "#B45309" : "#1D4ED8"
+                        }}>
+                          {p.tipo || "Propio"}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: "center", padding: "10px 8px" }}>
+                        <span style={{
+                          display: "inline-block",
+                          padding: "2px 7px",
                           borderRadius: 12,
                           fontSize: 11.5,
                           fontWeight: 700,
@@ -1605,6 +1731,9 @@ export default function ProyectosTab({
                         <div style={{ fontSize: 10, color: tokens.textMuted }}>
                           Fin: {p.fecha_fin_label}
                         </div>
+                      </td>
+                      <td style={{ padding: "10px 10px", fontWeight: 700, color: "#1D4ED8" }}>
+                        {formatoMonto((p.saldo_presupuesto || 0) / (p.duracion_meses || 1))}
                       </td>
                       <td style={{ padding: "10px 12px", fontWeight: 700, color: "#4338CA", background: "#F5F3FF" }}>
                         {formatoMonto(sumaTotalArs)}
@@ -1655,6 +1784,9 @@ export default function ProyectosTab({
                   }}>
                     TOTAL CONSOLIDADO
                   </td>
+                  <td style={{ textAlign: "center", padding: "12px 8px", color: tokens.textMuted }}>
+                    {proyectos.length} obras
+                  </td>
                   <td style={{ textAlign: "center", padding: "12px 8px", color: tokens.ink }}>
                     {resumenCartera.avanceGlobalPct}%
                   </td>
@@ -1669,6 +1801,9 @@ export default function ProyectosTab({
                   </td>
                   <td style={{ textAlign: "center", padding: "12px 8px", fontSize: 11.5, color: tokens.textMuted }}>
                     60 meses
+                  </td>
+                  <td style={{ padding: "12px 10px", color: "#1D4ED8" }}>
+                    {formatoMonto(proyectos.reduce((acc, p) => acc + ((p.saldo_presupuesto || 0) / (p.duracion_meses || 1)), 0))}
                   </td>
                   <td style={{ padding: "12px 14px", color: "#4338CA", background: "#E0E7FF" }}>
                     {formatoMonto(metricas.totalInversionArs)}
@@ -1714,17 +1849,29 @@ export default function ProyectosTab({
                 gap: 16
               }}>
                 <div>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 10 }}>
-                    <span style={{
-                      background: p.color + "18",
-                      color: p.color,
-                      padding: "3px 8px",
-                      borderRadius: 6,
-                      fontSize: 11.5,
-                      fontWeight: 700
-                    }}>
-                      {p.tag}
-                    </span>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 10, gap: 6, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span style={{
+                        background: p.color + "18",
+                        color: p.color,
+                        padding: "3px 8px",
+                        borderRadius: 6,
+                        fontSize: 11.5,
+                        fontWeight: 700
+                      }}>
+                        {p.tag}
+                      </span>
+                      <span style={{
+                        background: (p.tipo || "Propio") === "Socios" ? "#FEF3C7" : "#EFF6FF",
+                        color: (p.tipo || "Propio") === "Socios" ? "#B45309" : "#1D4ED8",
+                        padding: "3px 7px",
+                        borderRadius: 6,
+                        fontSize: 11,
+                        fontWeight: 700
+                      }}>
+                        {p.tipo || "Propio"}
+                      </span>
+                    </div>
                     <span style={{ fontSize: 12, fontWeight: 600, color: p.estado === "Finalizado" ? tokens.textMuted : tokens.positive }}>
                       ● {p.estado}
                     </span>
@@ -2007,10 +2154,16 @@ function NuevoProyectoModal({ onClose, onGuardar, tcReferencia }) {
     const nuevo = {
       id: "proy_" + Date.now(),
       nombre: nombre.trim(),
+      tipo: "Propio",
       tag: "Nueva Obra",
       categoria: "obra",
       tipologia,
       ubicacion: "Córdoba Capital",
+      presupuesto_total: total,
+      ejecutado: 0,
+      saldo_presupuesto: total,
+      avance_pct: 0,
+      fecha_fin_label: fechaEntrega,
       m2_totales: Number(m2) || 0,
       unidades_totales: Number(unidades) || 0,
       fecha_inicio: fechaInicio,

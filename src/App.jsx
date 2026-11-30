@@ -4,7 +4,6 @@ import ImportadorCashflow from "./ImportadorCashflow";
 import CargarMovimiento from "./CargarMovimiento";
 import CategoryManager from "./CategoryManager";
 import IndicadoresFinancierosTab from "./IndicadoresFinancierosTab";
-import MonitorFinancieroTab from "./MonitorFinancieroTab";
 import ImportadorMatrizExcel from "./ImportadorMatrizExcel";
 import ImportadorPresupuestoExcel from "./ImportadorPresupuestoExcel";
 import { tokens, fontImport } from "./tokens";
@@ -20,7 +19,7 @@ import {
   ChevronDown, ChevronRight, ChevronLeft, BarChart3, Pencil, Link as LinkIcon, Trash2,
   CalendarDays, Calendar, Scale, Percent, TrendingDown, TrendingUp, DollarSign, Activity, Wand2, RotateCcw, Upload,
   Cpu, Building2, Users, HardHat, FileSpreadsheet, CheckCircle2, XCircle, Loader2, Clock,
-  ShieldCheck, ArrowUpRight, ArrowDownRight, Layers, Sparkles, Plus,
+  ShieldCheck, ArrowUpRight, ArrowDownRight, Layers, Plus,
   Menu, X, Smartphone, Receipt
 } from "lucide-react";
 import { PWAInstallButton } from "./PWAInstallButton";
@@ -560,7 +559,6 @@ export default function App() {
   const [tcList, setTcList] = useState([]);
   const [fechaTC, setFechaTC] = useState(todayISO());
   const [valorTC, setValorTC] = useState("");
-  const [vistaMonitor, setVistaMonitor] = useState("ejecutivo"); // "ejecutivo" | "indicadores" | "externo"
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [liveDolarQuotes, setLiveDolarQuotes] = useState([]);
   const [testSupabaseStatus, setTestSupabaseStatus] = useState(null);
@@ -1596,85 +1594,19 @@ export default function App() {
               <div>
                 <h2 style={{ margin: "0 0 4px 0", fontFamily: tokens.fontDisplay, fontSize: 22, fontWeight: 600 }}>Monitor Financiero Link</h2>
                 <p style={{ margin: 0, fontSize: 13, color: tokens.textMuted }}>
-                  Situación actual de caja, ingresos/egresos y necesidad de caja mensual, stock por proyecto y valuación total, e indicadores clave.
+                  Matrices económicas y series históricas de variables financieras, cambiarias e índices de referencia.
                 </p>
               </div>
-              <div className="horizontal-scroll-menu" style={{ display: "flex", alignItems: "center", gap: 6, background: "#F1F5F9", padding: 4, borderRadius: 8, overflowX: "auto", WebkitOverflowScrolling: "touch", touchAction: "pan-x pan-y", maxWidth: "100%", width: "auto" }}>
-                <button
-                  onClick={() => { setVistaMonitor("ejecutivo"); fetchData(); }}
-                  style={{
-                    display: "flex", alignItems: "center", gap: 6, padding: "7px 14px",
-                    background: vistaMonitor === "ejecutivo" ? tokens.ink : "transparent",
-                    color: vistaMonitor === "ejecutivo" ? "#FFFFFF" : tokens.textMuted,
-                    border: "none", borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: "pointer",
-                    boxShadow: vistaMonitor === "ejecutivo" ? "0 1px 3px rgba(0,0,0,0.15)" : "none",
-                    flexShrink: 0
-                  }}
-                >
-                  <Activity size={14} color={vistaMonitor === "ejecutivo" ? tokens.gold : "currentColor"} />
-                  Tablero Ejecutivo (4 Cuadros)
-                </button>
-                <button
-                  onClick={() => setVistaMonitor("indicadores")}
-                  style={{
-                    display: "flex", alignItems: "center", gap: 6, padding: "7px 14px",
-                    background: vistaMonitor === "indicadores" ? tokens.ink : "transparent",
-                    color: vistaMonitor === "indicadores" ? "#FFFFFF" : tokens.textMuted,
-                    border: "none", borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: "pointer",
-                    boxShadow: vistaMonitor === "indicadores" ? "0 1px 3px rgba(0,0,0,0.15)" : "none",
-                    flexShrink: 0
-                  }}
-                >
-                  <BarChart3 size={14} color={vistaMonitor === "indicadores" ? tokens.gold : "currentColor"} />
-                  Matrices & Series Históricas
-                </button>
-                <button
-                  onClick={() => setVistaMonitor("externo")}
-                  style={{
-                    display: "flex", alignItems: "center", gap: 6, padding: "7px 14px",
-                    background: vistaMonitor === "externo" ? tokens.ink : "transparent",
-                    color: vistaMonitor === "externo" ? "#FFFFFF" : tokens.textMuted,
-                    border: "none", borderRadius: 6, fontSize: 12, fontWeight: 700, cursor: "pointer",
-                    boxShadow: vistaMonitor === "externo" ? "0 1px 3px rgba(0,0,0,0.15)" : "none",
-                    flexShrink: 0
-                  }}
-                >
-                  <Sparkles size={14} color={vistaMonitor === "externo" ? tokens.gold : "currentColor"} />
-                  Monitor Web Externo
-                </button>
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "7px 14px", background: tokens.ink, color: "#FFFFFF", borderRadius: 8, fontSize: 12, fontWeight: 700, boxShadow: "0 1px 3px rgba(0,0,0,0.15)" }}>
+                <BarChart3 size={14} color={tokens.gold} />
+                Matrices & Series Históricas
               </div>
             </div>
 
-            {vistaMonitor === "ejecutivo" && (
-              <MonitorFinancieroTab
-                weeks={weeks}
-                procesadas={procesadas}
-                kpis={kpis}
-                tcList={tcList}
-                arqueosList={arqueosList}
-                planesFondos={planesFondos}
-                incomeCats={incomeCats}
-                expenseCats={expenseCats}
-                fmt={fmt}
-                formatDate={formatDate}
-                onSyncTC={handleSyncTCFromMonitor}
-                onNavigateToTab={(target) => setTab(target)}
-                onRefresh={fetchData}
-              />
-            )}
-
-            {vistaMonitor === "indicadores" && (
-              <IndicadoresFinancierosTab 
-                onSyncTC={handleSyncTCFromMonitor}
-                onUpdate={fetchData}
-              />
-            )}
-
-            {vistaMonitor === "externo" && (
-              <div style={{ height: "calc(100vh - 200px)", background: tokens.surface, borderRadius: 10, border: `1px solid ${colorLineaFuerte}`, overflow: "hidden" }}>
-                <iframe src="https://monitor-econ-mico.vercel.app/" style={{ width: "100%", height: "100%", border: "none" }} title="Monitor Económico" />
-              </div>
-            )}
+            <IndicadoresFinancierosTab 
+              onSyncTC={handleSyncTCFromMonitor}
+              onUpdate={fetchData}
+            />
           </div>
         )}
 
@@ -3502,13 +3434,13 @@ function ResumenTab({
               <span style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.8px", color: tokens.gold }}>
                 Monitor Financiero Link
               </span>
-              <span style={{ fontSize: 11, color: "#94A3B8" }}>· Tablero Ejecutivo Consolidado</span>
+              <span style={{ fontSize: 11, color: "#94A3B8" }}>· Matrices & Series Históricas</span>
             </div>
             <div style={{ fontSize: 15, fontWeight: 600 }}>
-              Situación Actual · Ingresos y Egresos · Necesidad de Caja · Valuación de Stock
+              Matrices Económicas · Series Históricas · Variables de Mercado
             </div>
             <div style={{ fontSize: 12, color: "#94A3B8", marginTop: 3 }}>
-              Control de tesorería, análisis de déficit mensual de fondos, inventario de unidades e indicadores de mercado.
+              Seguimiento histórico de cotizaciones cambiarias, índices de construcción (CAC / IPC / Hormigón) y métricas de mercado.
             </div>
           </div>
         </div>
