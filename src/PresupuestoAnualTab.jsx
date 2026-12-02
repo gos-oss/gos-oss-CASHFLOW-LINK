@@ -104,10 +104,10 @@ export default function PresupuestoAnualTab({
 
   // Tipo de cambio de referencia para conversión a USD
   const tcPorDefecto = useMemo(() => {
-    if (!tcList || tcList.length === 0) return 1540; 
+    if (!tcList || tcList.length === 0) return 1550; 
     const sorted = [...tcList].sort((a, b) => (b.fecha_corte || "").localeCompare(a.fecha_corte || ""));
     const val = Number(sorted[0]?.saldo_efectivo);
-    return (val && !isNaN(val)) ? val : 1540;
+    return (val && !isNaN(val)) ? val : 1550;
   }, [tcList]);
 
   const [tcReferencia, setTcReferencia] = useState(tcPorDefecto);
@@ -603,7 +603,7 @@ export default function PresupuestoAnualTab({
 
       const convertir = (val) => {
         if (moneda === "USD") {
-          const usd = val / (tcReferencia || 1540);
+          const usd = val / (tcReferencia || 1550);
           return enMillones ? usd / 1000 : usd;
         } else {
           return enMillones ? val / 1_000_000 : val;
@@ -1778,7 +1778,7 @@ export default function PresupuestoAnualTab({
                         };
                         let realValARS;
                         if (moneda === "USD") {
-                          realValARS = enMillones ? val * 1000 * (tcReferencia || 1540) : val * (tcReferencia || 1540);
+                          realValARS = enMillones ? val * 1000 * (tcReferencia || 1550) : val * (tcReferencia || 1550);
                         } else {
                           realValARS = enMillones ? val * 1_000_000 : val;
                         }
@@ -2596,7 +2596,7 @@ export default function PresupuestoAnualTab({
                         letterSpacing: "0.5px"
                       }}
                     >
-                      🏗️ 2. PROYECTOS LINK & OBRAS EN CONSTRUCCIÓN (69,9% DEL EGRESO)
+                      🏗️ 2. PROYECTOS LINK & OBRAS EN CONSTRUCCIÓN ({totalEgSim > 0 ? ((totalObrasSim / totalEgSim) * 100).toFixed(1) : 0}% DEL EGRESO)
                     </td>
                   </tr>
 
