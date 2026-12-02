@@ -1,0 +1,640 @@
+import { BASE_INCOME, BASE_EXPENSE, slugify } from "./categories";
+import { parsearNumeroExcel } from "./ImportadorMatrizExcel";
+import { clearCachedAccessToken } from "./googleSheetsAuth";
+
+const SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets";
+
+export const DEFAULT_SHEET_CONFIG = {
+  spreadsheetId: "",
+  spreadsheetTitle: "",
+  sheetName: "",
+  sheetId: null,
+  headerRow: 1,
+  saldoInicialCell: "",
+  autoSyncOnLoad: true,
+  lastSyncAt: null,
+  mapping: {
+    fecha: -1,
+    tipo: -1,
+    concepto: -1,
+    montoArs: -1,
+    montoUsd: -1,
+    moneda: -1,
+    estado: -1,
+    nota: -1,
+  },
+};
+
+export function extractSpreadsheetId(input) {
+  const raw = String(input || "").trim();
+  if (!raw) return "";
+  const urlMatch = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
+  if (urlMatch && urlMatch[1]) return urlMatch[1];
+  const idMatch = raw.match(/^[a-zA-Z0-9-_]{15,}$/);
+  return idMatch ? raw : "";
+}
+
+export function columnIndexToLetter(index) {
+  let idx = Number(index);
+  if (isNaN(idx) || idx < 0) return "A";
+  let letter = "";
+  while (idx >= 0) {
+    letter = String.fromCharCode((idx % 26) + 65) + letter;
+    idx = Math.floor(idx / 26) - 1;
+  }
+  return letter;
+}
+
+export function quoteSheetName(name) {
+  const safe = String(name || "Hoja 1").replace(/'/g, "''");
+  return `'${safe}'`;
+}
+
+async function sheetsFetch(accessToken, url, options = {}) {
+  if (!accessToken) {
+    const err = new Error("Se requiere iniciar sesión con Google para acceder a Google Sheets.");
+    err.code = "NO_TOKEN";
+    throw err;
+  }
+
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {}),
+    },
+  });
+
+  if (res.status === 401) {
+    clearCachedAccessToken();
+    const err = new Error("Tu sesión de Google expiró. Vuelve a iniciar sesión para continuar.");
+    err.code = "AUTH_EXPIRED";
+    throw err;
+  }
+
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = json?.error?.message || `Error HTTP ${res.status} en Google Sheets API`;
+    const err = new Error(msg);
+    err.status = res.status;
+    throw err;
+  }
+
+  return json;
+}
+
+export async function fetchSpreadsheetMeta(accessToken, spreadsheetId) {
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(
+    spreadsheetId
+  )}?fields=properties.title,sheets.properties(sheetId,title,index,gridProperties)`;
+  const data = await sheetsFetch(accessToken, url);
+  return {
+    spreadsheetId,
+    title: data?.properties?.title || "Planilla Google Sheets",
+    sheets: (data?.sheets || []).map((s) => ({
+      sheetId: s.properties?.sheetId,
+      title: s.properties?.title || "Hoja",
+      index: s.properties?.index ?? 0,
+      rowCount: s.properties?.gridProperties?.rowCount ?? 1000,
+      columnCount: s.properties?.gridProperties?.columnCount ?? 26,
+    })),
+  };
+}
+
+export async function fetchSheetRawRows(accessToken, spreadsheetId, sheetName, maxCols = "Z", maxRows = 4000) {
+  const range = `${quoteSheetName(sheetName)}!A1:${maxCols}${maxRows}`;
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+    range
+  )}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`;
+  const data = await sheetsFetch(accessToken, url);
+  return Array.isArray(data?.values) ? data.values : [];
+}
+
+export async function fetchSingleCellValue(accessToken, spreadsheetId, sheetName, cellRef) {
+  const cleanRef = String(cellRef || "").trim();
+  if (!cleanRef) return null;
+  const fullRange = cleanRef.includes("!") ? cleanRef : `${quoteSheetName(sheetName)}!${cleanRef}`;
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+    fullRange
+  )}?valueRenderOption=UNFORMATTED_VALUE`;
+  const data = await sheetsFetch(accessToken, url);
+  const val = data?.values?.[0]?.[0];
+  if (val === undefined || val === null || val === "") return null;
+  return parsearNumeroExcel(val);
+}
+
+const MESES_LARGO = {
+  ene: "01", feb: "02", mar: "03", abr: "04", may: "05", jun: "06",
+  jul: "07", ago: "08", sep: "09", set: "09", oct: "10", nov: "11", dic: "12",
+  enero: "01", febrero: "02", marzo: "03", abril: "04", mayo: "05", junio: "06",
+  julio: "07", agosto: "08", septiembre: "09", setiembre: "09", octubre: "10", noviembre: "11", diciembre: "12",
+  jan: "01", apr: "04", aug: "08", dec: "12",
+};
+
+export function parseSheetDate(rawVal) {
+  if (rawVal === null || rawVal === undefined || rawVal === "") return null;
+
+  // Número serial de Google Sheets / Excel (base 1899-12-30)
+  if (typeof rawVal === "number" && rawVal > 20000 && rawVal < 80000) {
+    const baseMs = Date.UTC(1899, 11, 30);
+    const dt = new Date(baseMs + Math.round(rawVal) * 86400000);
+    const y = dt.getUTCFullYear();
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(dt.getUTCDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+
+  const s = String(rawVal).trim();
+  if (!s) return null;
+
+  // YYYY-MM-DD o YYYY/MM/DD
+  const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  if (isoMatch) {
+    const y = Number(isoMatch[1]);
+    const m = Number(isoMatch[2]);
+    const d = Number(isoMatch[3]);
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+  }
+
+  // DD/MM/YYYY o DD-MM-YYYY o DD/MM/YY
+  const dmyMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
+  if (dmyMatch) {
+    const d = Number(dmyMatch[1]);
+    const m = Number(dmyMatch[2]);
+    let y = Number(dmyMatch[3]);
+    if (y < 100) y += 2000;
+    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+      return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    }
+  }
+
+  // DD-mes-YYYY o DD/mes/YY (ej: 16-sep-2026)
+  const txtMatch = s.toLowerCase().match(/^(\d{1,2})[-/\s]+([a-záéíóú]+)(?:[-/\s]+(\d{2,4}))?$/i);
+  if (txtMatch) {
+    const d = Number(txtMatch[1]);
+    const mon = MESES_LARGO[txtMatch[2].normalize("NFD").replace(/[\u0300-\u036f]/g, "")];
+    let y = txtMatch[3] ? Number(txtMatch[3]) : new Date().getFullYear();
+    if (y < 100) y += 2000;
+    if (mon && d >= 1 && d <= 31) {
+      return `${y}-${mon}-${String(d).padStart(2, "0")}`;
+    }
+  }
+
+  return null;
+}
+
+export function formatIsoToSheetDate(isoStr) {
+  if (!isoStr || !String(isoStr).includes("-")) return isoStr || "";
+  const [y, m, d] = String(isoStr).split("-");
+  return `${d}/${m}/${y}`;
+}
+
+function normalizeHeader(h) {
+  return String(h || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+}
+
+export function detectColumnMapping(headers = []) {
+  const norm = headers.map(normalizeHeader);
+  const findCol = (patterns, exclude = []) =>
+    norm.findIndex(
+      (h) => h && patterns.some((p) => h.includes(p)) && !exclude.some((ex) => h.includes(ex))
+    );
+
+  const fecha = findCol(["fecha", "date", "dia", "vencimiento", "f.mov"]);
+  const tipo = findCol(["tipo", "flujo", "naturaleza", "ing/eg", "i/e", "clase", "operacion"]);
+  const concepto = findCol(["concepto", "rubro", "categoria", "detalle", "descripcion", "item", "cuenta"]);
+  const montoUsd = findCol(["usd", "u$d", "u$s", "dolar", "dolares"]);
+  const moneda = findCol(["moneda", "divisa", "currency"]);
+  const montoArs = findCol(
+    ["ars", "pesos", "monto", "importe", "valor", "$", "total"],
+    ["usd", "u$d", "u$s", "dolar", "acum", "saldo"]
+  );
+  const estado = findCol(["estado", "status", "situacion", "pagado", "confirmado"]);
+  const nota = findCol(["nota", "obs", "observacion", "comentario", "comprobante", "referencia", "banco"]);
+
+  return {
+    fecha,
+    tipo,
+    concepto,
+    montoArs,
+    montoUsd,
+    moneda,
+    estado,
+    nota,
+  };
+}
+
+const CONCEPT_SYNONYMS = [
+  { key: "cuposNeuquen", tipo: "ingreso", tokens: ["cupo neuquen", "cupos neuquen", "neuquen"] },
+  { key: "cuposBoulevard", tipo: "ingreso", tokens: ["cupo boulevard", "cupos boulevard", "boulevard"] },
+  { key: "cupoDuo", tipo: "ingreso", tokens: ["cupo duo", "cupo + duo", "mas duo"] },
+  { key: "cupos300", tipo: "ingreso", tokens: ["cupo 300", "cupos #300", "300"] },
+  { key: "cobranzasCuotas", tipo: "ingreso", tokens: ["cobranza", "cuotas", "clientes", "cc clientes"] },
+  { key: "posiblesVentas", tipo: "ingreso", tokens: ["posibles ventas", "venta", "ventas"] },
+  { key: "otrosIngresos", tipo: "ingreso", tokens: ["otros ingresos", "ingreso vario"] },
+  { key: "socios", tipo: "egreso", tokens: ["socios", "socio"] },
+  { key: "chequesEmitidos", tipo: "egreso", tokens: ["cheque", "cheques", "echeq"] },
+  { key: "prestamos", tipo: "egreso", tokens: ["prestamo", "prestamos", "banco"] },
+  { key: "sueldosOficina", tipo: "egreso", tokens: ["sueldos oficina", "sueldos", "azlepi"] },
+  { key: "cargasSociales", tipo: "egreso", tokens: ["cargas sociales", "f931", "afip sueldos"] },
+  { key: "quincenaObra", tipo: "egreso", tokens: ["quincena", "obra", "jornal"] },
+  { key: "planesImpuestos", tipo: "egreso", tokens: ["impuesto", "impuestos", "planes de pago", "afip", "arca", "iibb"] },
+  { key: "tarjetas", tipo: "egreso", tokens: ["tarjeta", "tarjetas", "visa", "amex", "master"] },
+  { key: "externos", tipo: "egreso", tokens: ["externo", "externos", "honorario"] },
+  { key: "seguros", tipo: "egreso", tokens: ["seguro", "seguros", "poliza"] },
+  { key: "mensuales", tipo: "egreso", tokens: ["mensual", "mensuales", "alquiler", "servicio"] },
+  { key: "rentaAnticipada", tipo: "egreso", tokens: ["renta anticipada", "renta"] },
+  { key: "bajaClientes", tipo: "egreso", tokens: ["baja cliente", "baja"] },
+  { key: "terrenoNeuquen", tipo: "egreso", tokens: ["terreno neuquen", "terreno"] },
+  { key: "colonia", tipo: "egreso", tokens: ["colonia"] },
+  { key: "pagosDia", tipo: "egreso", tokens: ["pagos del dia", "pago del dia", "caja chica"] },
+  { key: "rrhh", tipo: "egreso", tokens: ["rrhh", "recursos humanos"] },
+  { key: "mkt", tipo: "egreso", tokens: ["mkt", "marketing", "publicidad"] },
+  { key: "tdys", tipo: "egreso", tokens: ["tdys", "et"] },
+  { key: "cx", tipo: "egreso", tokens: ["cx", "experiencia"] },
+  { key: "postVenta", tipo: "egreso", tokens: ["post venta", "postventa"] },
+  { key: "contratistas", tipo: "egreso", tokens: ["contratista", "contratistas", "certificado"] },
+  { key: "proveedores", tipo: "egreso", tokens: ["proveedor", "proveedores", "material"] },
+  { key: "otros", tipo: "egreso", tokens: ["otros egresos", "otros", "varios"] },
+];
+
+export function matchConceptKey(rawConcept, tipo, extraIncomeCats = [], extraExpenseCats = []) {
+  const clean = normalizeHeader(rawConcept);
+  if (!clean) {
+    return tipo === "ingreso" ? "otrosIngresos" : "otros";
+  }
+
+  const catalog =
+    tipo === "ingreso"
+      ? [...BASE_INCOME, ...extraIncomeCats]
+      : [...BASE_EXPENSE, ...extraExpenseCats];
+
+  const exact = catalog.find(
+    (c) => normalizeHeader(c.label) === clean || normalizeHeader(c.key) === clean
+  );
+  if (exact) return exact.key;
+
+  const syn = CONCEPT_SYNONYMS.find(
+    (s) => s.tipo === tipo && s.tokens.some((tok) => clean.includes(tok))
+  );
+  if (syn) return syn.key;
+
+  const partial = catalog.find(
+    (c) =>
+      normalizeHeader(c.label).includes(clean) ||
+      (clean.length >= 4 && clean.includes(normalizeHeader(c.label)))
+  );
+  if (partial) return partial.key;
+
+  return "custom_" + slugify(rawConcept);
+}
+
+export function normalizeTipo(rawTipo, fallbackSignedAmount = 0) {
+  const t = normalizeHeader(rawTipo);
+  if (t) {
+    if (
+      t.includes("ing") ||
+      t.includes("cobr") ||
+      t.includes("entra") ||
+      t.includes("venta") ||
+      t.includes("credit") ||
+      t === "+" ||
+      t === "i"
+    ) {
+      return "ingreso";
+    }
+    if (
+      t.includes("egr") ||
+      t.includes("pag") ||
+      t.includes("gast") ||
+      t.includes("salid") ||
+      t.includes("debit") ||
+      t === "-" ||
+      t === "e"
+    ) {
+      return "egreso";
+    }
+  }
+  if (fallbackSignedAmount < 0) return "egreso";
+  if (fallbackSignedAmount > 0) return "ingreso";
+  return "egreso";
+}
+
+export function normalizeEstado(rawEstado, fechaIso, todayIso) {
+  const e = normalizeHeader(rawEstado);
+  if (e) {
+    if (
+      e.includes("ejec") ||
+      e.includes("real") ||
+      e.includes("pag") ||
+      e.includes("cobr") ||
+      e.includes("conf") ||
+      e === "ok" ||
+      e === "si"
+    ) {
+      return "real";
+    }
+    if (e.includes("proy") || e.includes("pend") || e.includes("est")) {
+      return "proyectado";
+    }
+  }
+  return fechaIso && todayIso && fechaIso <= todayIso ? "real" : "proyectado";
+}
+
+export function parseSheetMovements(
+  rows,
+  mapping,
+  headerRow = 1,
+  extraIncomeCats = [],
+  extraExpenseCats = []
+) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { headers: [], movements: [], skipped: [] };
+  }
+
+  const hdrIdx = Math.max(0, Number(headerRow || 1) - 1);
+  const headers = (rows[hdrIdx] || []).map((v) => String(v ?? "").trim());
+  const movements = [];
+  const skipped = [];
+
+  const todayIso = (() => {
+    try {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/Argentina/Buenos_Aires",
+      }).format(new Date());
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  })();
+
+  for (let i = hdrIdx + 1; i < rows.length; i++) {
+    const row = rows[i] || [];
+    const rowNumber = i + 1;
+
+    const hasAnyValue = row.some((c) => c !== null && c !== undefined && String(c).trim() !== "");
+    if (!hasAnyValue) continue;
+
+    const rawFecha = mapping.fecha >= 0 ? row[mapping.fecha] : null;
+    const fecha = parseSheetDate(rawFecha);
+    if (!fecha) {
+      skipped.push({ rowNumber, reason: `Fecha inválida o vacía ("${rawFecha ?? ""}")` });
+      continue;
+    }
+
+    const rawArs = mapping.montoArs >= 0 ? parsearNumeroExcel(row[mapping.montoArs]) : 0;
+    const rawUsd = mapping.montoUsd >= 0 ? parsearNumeroExcel(row[mapping.montoUsd]) : 0;
+    const rawMoneda = mapping.moneda >= 0 ? normalizeHeader(row[mapping.moneda]) : "";
+
+    let montoArs = rawArs;
+    let montoUsd = rawUsd;
+
+    // Si el Sheet usa una única columna "Monto" + una columna "Moneda" (ARS / USD)
+    if (mapping.moneda >= 0 && mapping.montoUsd < 0 && rawMoneda) {
+      if (rawMoneda.includes("usd") || rawMoneda.includes("u$d") || rawMoneda.includes("dolar")) {
+        montoUsd = rawArs;
+        montoArs = 0;
+      }
+    }
+
+    if (montoArs === 0 && montoUsd === 0) {
+      skipped.push({ rowNumber, reason: "Importe en $0 y U$D 0" });
+      continue;
+    }
+
+    const rawTipo = mapping.tipo >= 0 ? row[mapping.tipo] : "";
+    const signedHint = montoArs !== 0 ? montoArs : montoUsd;
+    const tipo = normalizeTipo(rawTipo, signedHint);
+
+    montoArs = Math.abs(montoArs);
+    montoUsd = Math.abs(montoUsd);
+
+    const conceptoRaw =
+      mapping.concepto >= 0 ? String(row[mapping.concepto] ?? "").trim() : "";
+    const conceptoKey = matchConceptKey(conceptoRaw, tipo, extraIncomeCats, extraExpenseCats);
+    const rawEstado = mapping.estado >= 0 ? row[mapping.estado] : "";
+    const estado = normalizeEstado(rawEstado, fecha, todayIso);
+    const nota = mapping.nota >= 0 ? String(row[mapping.nota] ?? "").trim() : "";
+
+    movements.push({
+      id: `gs_row_${rowNumber}`,
+      rowNumber,
+      fecha,
+      tipo,
+      conceptoRaw: conceptoRaw || conceptoKey.replace(/^custom_/, ""),
+      conceptoKey,
+      montoArs,
+      montoUsd,
+      estado,
+      nota,
+    });
+  }
+
+  return { headers, movements, skipped };
+}
+
+export function aggregateSheetMovementsToWeeks(movements = []) {
+  const byDate = {};
+  let totalIngresosArs = 0;
+  let totalEgresosArs = 0;
+  let totalIngresosUsd = 0;
+  let totalEgresosUsd = 0;
+
+  movements.forEach((mov) => {
+    const f = mov.fecha;
+    if (!f) return;
+    if (!byDate[f]) {
+      byDate[f] = {
+        id: f,
+        week_start: f,
+        status: mov.estado === "real" ? "real" : "proyectado",
+        income: {},
+        expense: {},
+        notesObj: {},
+      };
+    }
+
+    const day = byDate[f];
+    if (mov.estado === "real") {
+      day.status = "real";
+    }
+
+    const field = mov.tipo === "ingreso" ? "income" : "expense";
+    const key = mov.conceptoKey;
+    const prev = day[field][key] || { ars: 0, usd: 0 };
+    day[field][key] = {
+      ars: Number(prev.ars || 0) + Number(mov.montoArs || 0),
+      usd: Number(prev.usd || 0) + Number(mov.montoUsd || 0),
+    };
+
+    if (mov.nota) {
+      const noteKey = `${mov.tipo}_${key}`;
+      day.notesObj[noteKey] = day.notesObj[noteKey]
+        ? `${day.notesObj[noteKey]} | ${mov.nota}`
+        : mov.nota;
+    }
+
+    if (mov.tipo === "ingreso") {
+      totalIngresosArs += Number(mov.montoArs || 0);
+      totalIngresosUsd += Number(mov.montoUsd || 0);
+    } else {
+      totalEgresosArs += Number(mov.montoArs || 0);
+      totalEgresosUsd += Number(mov.montoUsd || 0);
+    }
+  });
+
+  const semanasAgregadas = Object.values(byDate)
+    .sort((a, b) => a.week_start.localeCompare(b.week_start))
+    .map((d) => ({
+      id: d.id,
+      week_start: d.week_start,
+      status: d.status,
+      income: d.income,
+      expense: d.expense,
+      notes: JSON.stringify(d.notesObj || {}),
+    }));
+
+  return {
+    semanasAgregadas,
+    totalIngresosArs,
+    totalEgresosArs,
+    totalIngresosUsd,
+    totalEgresosUsd,
+    fechasUnicas: semanasAgregadas.length,
+  };
+}
+
+export function computeSyncDiff(existingWeeks = [], incomingWeeks = [], modo = "reemplazar") {
+  const existingMap = new Map(existingWeeks.map((w) => [w.week_start, w]));
+  const incomingMap = new Map(incomingWeeks.map((w) => [w.week_start, w]));
+
+  let agregadas = 0;
+  let actualizadas = 0;
+  let sinCambios = 0;
+  let eliminadas = 0;
+
+  incomingWeeks.forEach((inc) => {
+    const prev = existingMap.get(inc.week_start);
+    if (!prev) {
+      agregadas++;
+    } else {
+      const changed =
+        JSON.stringify(prev.income || {}) !== JSON.stringify(inc.income || {}) ||
+        JSON.stringify(prev.expense || {}) !== JSON.stringify(inc.expense || {});
+      if (changed) actualizadas++;
+      else sinCambios++;
+    }
+  });
+
+  if (modo === "reemplazar") {
+    existingWeeks.forEach((ex) => {
+      if (!incomingMap.has(ex.week_start)) eliminadas++;
+    });
+  }
+
+  return { agregadas, actualizadas, sinCambios, eliminadas };
+}
+
+export function buildSheetRowValues(movement, mapping, minLength = 8) {
+  const indices = Object.values(mapping || {}).filter((v) => typeof v === "number" && v >= 0);
+  const maxCol = Math.max(minLength - 1, ...(indices.length ? indices : [6]));
+  const row = new Array(maxCol + 1).fill("");
+
+  if (mapping.fecha >= 0) row[mapping.fecha] = formatIsoToSheetDate(movement.fecha);
+  if (mapping.tipo >= 0) row[mapping.tipo] = movement.tipo === "ingreso" ? "Ingreso" : "Egreso";
+  if (mapping.concepto >= 0) row[mapping.concepto] = movement.conceptoRaw || movement.conceptoKey || "";
+
+  if (mapping.moneda >= 0 && mapping.montoUsd < 0 && mapping.montoArs >= 0) {
+    const usaUsd = Number(movement.montoUsd || 0) > 0 && Number(movement.montoArs || 0) === 0;
+    row[mapping.moneda] = usaUsd ? "USD" : "ARS";
+    row[mapping.montoArs] = usaUsd ? Number(movement.montoUsd || 0) : Number(movement.montoArs || 0);
+  } else {
+    if (mapping.montoArs >= 0) row[mapping.montoArs] = Number(movement.montoArs || 0);
+    if (mapping.montoUsd >= 0) row[mapping.montoUsd] = Number(movement.montoUsd || 0);
+  }
+
+  if (mapping.estado >= 0) {
+    row[mapping.estado] = movement.estado === "real" || movement.estado === "ejecutado"
+      ? "Ejecutado"
+      : "Proyectado";
+  }
+  if (mapping.nota >= 0) row[mapping.nota] = movement.nota || "";
+
+  return row;
+}
+
+export async function appendMovementRowToSheet(
+  accessToken,
+  spreadsheetId,
+  sheetName,
+  mapping,
+  movement
+) {
+  const values = [buildSheetRowValues(movement, mapping)];
+  const endCol = columnIndexToLetter(values[0].length - 1);
+  const range = `${quoteSheetName(sheetName)}!A:${endCol}`;
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+    range
+  )}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`;
+
+  return sheetsFetch(accessToken, url, {
+    method: "POST",
+    body: JSON.stringify({ values }),
+  });
+}
+
+export async function updateMovementRowInSheet(
+  accessToken,
+  spreadsheetId,
+  sheetName,
+  mapping,
+  rowNumber,
+  movement
+) {
+  const values = [buildSheetRowValues(movement, mapping)];
+  const endCol = columnIndexToLetter(values[0].length - 1);
+  const range = `${quoteSheetName(sheetName)}!A${rowNumber}:${endCol}${rowNumber}`;
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+    range
+  )}?valueInputOption=USER_ENTERED`;
+
+  return sheetsFetch(accessToken, url, {
+    method: "PUT",
+    body: JSON.stringify({ range, values }),
+  });
+}
+
+export async function deleteMovementRowInSheet(
+  accessToken,
+  spreadsheetId,
+  sheetId,
+  rowNumber
+) {
+  if (sheetId === null || sheetId === undefined) {
+    throw new Error("Falta el sheetId de la pestaña para eliminar la fila en Google Sheets.");
+  }
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}:batchUpdate`;
+  return sheetsFetch(accessToken, url, {
+    method: "POST",
+    body: JSON.stringify({
+      requests: [
+        {
+          deleteDimension: {
+            range: {
+              sheetId: Number(sheetId),
+              dimension: "ROWS",
+              startIndex: Number(rowNumber) - 1,
+              endIndex: Number(rowNumber),
+            },
+          },
+        },
+      ],
+    }),
+  });
+}

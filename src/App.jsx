@@ -29,6 +29,29 @@ import StockDisponibleTab from "./StockDisponibleTab";
 import ProyectosTab from "./ProyectosTab";
 import CuentasCorrientesTab from "./CuentasCorrientesTab";
 import {
+  initGoogleAuth,
+  googleSignIn,
+  googleLogout,
+} from "./googleSheetsAuth";
+import {
+  DEFAULT_SHEET_CONFIG,
+  fetchSpreadsheetMeta,
+  fetchSheetRawRows,
+  fetchSingleCellValue,
+  parseSheetMovements,
+  aggregateSheetMovementsToWeeks,
+  computeSyncDiff,
+  appendMovementRowToSheet,
+  updateMovementRowInSheet,
+  deleteMovementRowInSheet,
+} from "./googleSheetsSync";
+import {
+  GoogleSheetsConnector,
+  GoogleSheetsMovimientosBar,
+  SheetMovementsAuditPanel,
+  SheetConfirmModal,
+} from "./GoogleSheetsConnector";
+import {
   PLAN_INCOME_CATS,
   PLAN_PROJECT_CATS,
   PLAN_EXPENSE_CATS,
@@ -564,6 +587,25 @@ export default function App() {
   const [testSupabaseStatus, setTestSupabaseStatus] = useState(null);
   const [probandoSupabase, setProbandoSupabase] = useState(false);
 
+  // Google Sheets Bidireccional
+  const [googleUser, setGoogleUser] = useState(null);
+  const [googleAccessToken, setGoogleAccessToken] = useState(null);
+  const [isGoogleLoggingIn, setIsGoogleLoggingIn] = useState(false);
+  const [sheetConfig, setSheetConfig] = useState(() => {
+    try {
+      const saved = typeof window !== "undefined" && window.localStorage.getItem("cf_gsheets_cashflow_config");
+      if (saved) return { ...DEFAULT_SHEET_CONFIG, ...JSON.parse(saved) };
+    } catch {}
+    return DEFAULT_SHEET_CONFIG;
+  });
+  const [sheetMovements, setSheetMovements] = useState([]);
+  const [sheetSyncStatus, setSheetSyncStatus] = useState({ syncing: false, message: "", error: false });
+  const [showSheetAudit, setShowSheetAudit] = useState(false);
+  const [sheetAuditAddOpen, setSheetAuditAddOpen] = useState(false);
+  const [confirmDialog, setConfirmDialog] = useState(null);
+  const [confirmDialogBusy, setConfirmDialogBusy] = useState(false);
+  const autoSyncAttemptedRef = useRef(false);
+
   const tcActual = useMemo(() => {
     if (tcList && tcList.length > 0) {
       const sorted = [...tcList].sort((a, b) => b.fecha_corte.localeCompare(a.fecha_corte));
@@ -619,9 +661,20 @@ export default function App() {
     };
     window.addEventListener("storage", handleStorage);
     window.addEventListener("message", handleMsg);
+    const unsubGoogle = initGoogleAuth(
+      (user, token) => {
+        setGoogleUser(user);
+        setGoogleAccessToken(token);
+      },
+      (userWithoutToken) => {
+        setGoogleUser(userWithoutToken || null);
+        setGoogleAccessToken(null);
+      }
+    );
     return () => {
       window.removeEventListener("storage", handleStorage);
       window.removeEventListener("message", handleMsg);
+      if (typeof unsubGoogle === "function") unsubGoogle();
     };
   }, []);
 
@@ -670,8 +723,19 @@ export default function App() {
       const mapRow = pData.find(r => r.id === "mapping");
       if (mapRow) setMapping(mapRow.data || { ingreso: {}, egreso: {} });
 
+      const gsheetsRow = pData.find(r => r.id === "gsheets_cashflow_config");
+      if (gsheetsRow?.data) {
+        const mergedCfg = { ...DEFAULT_SHEET_CONFIG, ...gsheetsRow.data };
+        setSheetConfig(mergedCfg);
+        try {
+          window.localStorage.setItem("cf_gsheets_cashflow_config", JSON.stringify(mergedCfg));
+        } catch {}
+      }
+
       let planesTemporales = {};
-      pData.forEach(r => { if (r.id !== "mapping") planesTemporales[r.id] = r.data; });
+      pData.forEach(r => {
+        if (r.id !== "mapping" && r.id !== "gsheets_cashflow_config") planesTemporales[r.id] = r.data;
+      });
 
       // Migración: si el 2026 todavía tiene el esquema viejo (Proyectos como una sola fila
       // agregada, sin desglose por proyecto individual), lo reemplaza por los datos reales
@@ -764,6 +828,187 @@ export default function App() {
     await supabase.from("cashflow_weeks").upsert(semanasNuevas);
     fetchData();
   };
+
+  const handleSaveSheetConfig = useCallback(async (nextCfg) => {
+    const clean = {
+      ...DEFAULT_SHEET_CONFIG,
+      ...nextCfg,
+      mapping: { ...DEFAULT_SHEET_CONFIG.mapping, ...(nextCfg?.mapping || {}) },
+    };
+    setSheetConfig(clean);
+    try {
+      window.localStorage.setItem("cf_gsheets_cashflow_config", JSON.stringify(clean));
+    } catch {}
+    await supabase.from("cashflow_plan").upsert({ id: "gsheets_cashflow_config", data: clean });
+    setSheetSyncStatus({ syncing: false, message: "Configuración de Google Sheets guardada.", error: false });
+  }, []);
+
+  const applyAggregatedSheetToCashflow = useCallback(async (cfg, agg, saldoInicialVal) => {
+    const incomingWeeks = agg.semanasAgregadas || [];
+    const incomingSet = new Set(incomingWeeks.map((w) => w.week_start));
+    const idsToDelete = (weeks || [])
+      .filter((w) => !incomingSet.has(w.week_start))
+      .map((w) => w.id || w.week_start)
+      .filter(Boolean);
+
+    if (idsToDelete.length > 0) {
+      for (let i = 0; i < idsToDelete.length; i += 50) {
+        await supabase.from("cashflow_weeks").delete().in("id", idsToDelete.slice(i, i + 50));
+      }
+    }
+
+    if (incomingWeeks.length > 0) {
+      const sanitized = incomingWeeks.map((w) => ({
+        id: w.id || w.week_start,
+        week_start: w.week_start,
+        status: w.status || "proyectado",
+        income: w.income || {},
+        expense: w.expense || {},
+        notes: typeof w.notes === "string" ? w.notes : JSON.stringify(w.notes || {}),
+      }));
+      for (let i = 0; i < sanitized.length; i += 30) {
+        await supabase.from("cashflow_weeks").upsert(sanitized.slice(i, i + 30));
+      }
+    }
+
+    if (saldoInicialVal !== null && saldoInicialVal !== undefined && !isNaN(saldoInicialVal) && incomingWeeks.length > 0) {
+      const fechaArqueo = incomingWeeks[0].week_start;
+      await supabase.from("cashflow_settings").upsert({
+        id: "arqueo_" + fechaArqueo,
+        fecha_corte: fechaArqueo,
+        saldo_efectivo: 0,
+        saldo_banco: Number(saldoInicialVal) || 0,
+        tipo_cambio: getTC(fechaArqueo) || 1550,
+      });
+    }
+
+    const updatedCfg = { ...cfg, lastSyncAt: new Date().toISOString() };
+    await handleSaveSheetConfig(updatedCfg);
+    await fetchData();
+  }, [weeks, getTC, handleSaveSheetConfig]);
+
+  const handlePullFromSheet = useCallback(async (cfgOverride = null, { isAuto = false } = {}) => {
+    const cfg = cfgOverride || sheetConfig;
+    if (!googleAccessToken || !cfg?.spreadsheetId || !cfg?.sheetName) return;
+
+    setSheetSyncStatus({ syncing: true, message: "Leyendo movimientos desde Google Sheets...", error: false });
+    try {
+      const rows = await fetchSheetRawRows(googleAccessToken, cfg.spreadsheetId, cfg.sheetName);
+      const parsed = parseSheetMovements(rows, cfg.mapping, cfg.headerRow, [], []);
+      setSheetMovements(parsed.movements);
+
+      let saldoInicialVal = null;
+      if (cfg.saldoInicialCell) {
+        try {
+          saldoInicialVal = await fetchSingleCellValue(
+            googleAccessToken,
+            cfg.spreadsheetId,
+            cfg.sheetName,
+            cfg.saldoInicialCell
+          );
+        } catch {
+          saldoInicialVal = null;
+        }
+      }
+
+      const agg = aggregateSheetMovementsToWeeks(parsed.movements);
+      const diff = computeSyncDiff(weeks, agg.semanasAgregadas, "reemplazar");
+      const hasChanges = diff.agregadas > 0 || diff.actualizadas > 0 || diff.eliminadas > 0 || saldoInicialVal !== null;
+
+      if (isAuto && !hasChanges) {
+        const updatedCfg = { ...cfg, lastSyncAt: new Date().toISOString() };
+        await handleSaveSheetConfig(updatedCfg);
+        setSheetSyncStatus({
+          syncing: false,
+          message: `Sincronizado al día (${parsed.movements.length} filas en Sheet).`,
+          error: false,
+        });
+        return;
+      }
+
+      setSheetSyncStatus({ syncing: false, message: "", error: false });
+      const items = [
+        { label: "Planilla / Pestaña", value: `${cfg.spreadsheetTitle || cfg.spreadsheetId} · ${cfg.sheetName}` },
+        { label: "Filas individuales leídas", value: `${parsed.movements.length} movimientos (${agg.fechasUnicas} fechas)` },
+        { label: "Cambios vs Cashflow local", value: `+${diff.agregadas} nuevas · ${diff.actualizadas} modificadas · ${diff.eliminadas} quitadas` },
+        { label: "Total Ingresos (ARS / USD)", value: `$ ${fmt(agg.totalIngresosArs)} / U$D ${fmt(agg.totalIngresosUsd)}` },
+        { label: "Total Egresos (ARS / USD)", value: `$ ${fmt(agg.totalEgresosArs)} / U$D ${fmt(agg.totalEgresosUsd)}` },
+      ];
+      if (saldoInicialVal !== null) {
+        items.push({ label: `Saldo Inicial (${cfg.saldoInicialCell})`, value: `$ ${fmt(saldoInicialVal)}` });
+      }
+
+      setConfirmDialog({
+        title: isAuto ? "Novedades en tu Google Sheet" : "Confirmar sincronización desde Google Sheets",
+        description: "Se actualizarán las fechas del Cashflow local para reflejar exactamente los movimientos de tu hoja de Google Sheets.",
+        items,
+        warning: diff.eliminadas > 0
+          ? `Se quitarán ${diff.eliminadas} fechas locales que no figuran en el Google Sheet actual.`
+          : null,
+        confirmLabel: "Aplicar Cash desde Sheet",
+        cancelLabel: "Omitir por ahora",
+        onConfirmAction: async () => {
+          await applyAggregatedSheetToCashflow(cfg, agg, saldoInicialVal);
+          setSheetSyncStatus({
+            syncing: false,
+            message: `¡Cash sincronizado desde Google Sheets (${parsed.movements.length} movimientos)!`,
+            error: false,
+          });
+        },
+      });
+    } catch (err) {
+      if (err.code === "AUTH_EXPIRED") {
+        setGoogleAccessToken(null);
+      }
+      setSheetSyncStatus({
+        syncing: false,
+        message: err.message || "Error al sincronizar desde Google Sheets.",
+        error: true,
+      });
+    }
+  }, [googleAccessToken, sheetConfig, weeks, handleSaveSheetConfig, applyAggregatedSheetToCashflow]);
+
+  const handleGoogleSignInAction = async () => {
+    setIsGoogleLoggingIn(true);
+    try {
+      const res = await googleSignIn();
+      if (res) {
+        setGoogleUser(res.user);
+        setGoogleAccessToken(res.accessToken);
+        autoSyncAttemptedRef.current = false;
+      }
+    } catch (err) {
+      setSheetSyncStatus({
+        syncing: false,
+        message: err?.message || "No se pudo completar el inicio de sesión con Google.",
+        error: true,
+      });
+    } finally {
+      setIsGoogleLoggingIn(false);
+    }
+  };
+
+  const handleGoogleLogoutAction = async () => {
+    await googleLogout();
+    setGoogleUser(null);
+    setGoogleAccessToken(null);
+    setSheetMovements([]);
+    autoSyncAttemptedRef.current = false;
+  };
+
+  useEffect(() => {
+    if (
+      loaded &&
+      googleAccessToken &&
+      sheetConfig?.autoSyncOnLoad &&
+      sheetConfig?.spreadsheetId &&
+      sheetConfig?.sheetName &&
+      !autoSyncAttemptedRef.current
+    ) {
+      autoSyncAttemptedRef.current = true;
+      handlePullFromSheet(sheetConfig, { isAuto: true });
+    }
+  }, [loaded, googleAccessToken, sheetConfig, handlePullFromSheet]);
 
   const handleImportarMatrizExcel = async ({
     semanas,
@@ -1056,7 +1301,48 @@ export default function App() {
     }
 
     await supabase.from("cashflow_weeks").upsert(updates);
-    await fetchData(); 
+    await fetchData();
+
+    if (googleAccessToken && sheetConfig?.spreadsheetId && sheetConfig?.sheetName) {
+      const cats = tipo === "ingreso" ? incomeCats : expenseCats;
+      const conceptoLabel = cats.find((c) => c.key === key)?.label || key.replace(/^custom_/, "");
+      setConfirmDialog({
+        title: "Sincronizar movimiento con Google Sheets",
+        description: `Guardaste este movimiento en el sistema. ¿Deseas escribirlo también en tu hoja "${sheetConfig.spreadsheetTitle || "Google Sheets"}" (${sheetConfig.sheetName})?`,
+        items: [
+          { label: "Fechas a agregar en Sheet", value: todasLasFechas.map(formatDate).join(", ") },
+          { label: "Tipo / Concepto", value: `${tipo === "ingreso" ? "Ingreso" : "Egreso"} · ${conceptoLabel}` },
+          { label: "Importe ARS / USD", value: `$ ${fmt(montoArs)} · U$D ${fmt(montoUsd)}` },
+          { label: "Estado", value: estado === "real" || estado === "ejecutado" ? "Ejecutado" : "Proyectado" },
+        ],
+        confirmLabel: "Escribir en Google Sheets",
+        cancelLabel: "Solo guardar en la app",
+        onConfirmAction: async () => {
+          for (const f of todasLasFechas) {
+            await appendMovementRowToSheet(
+              googleAccessToken,
+              sheetConfig.spreadsheetId,
+              sheetConfig.sheetName,
+              sheetConfig.mapping,
+              {
+                fecha: f,
+                tipo,
+                conceptoRaw: conceptoLabel,
+                conceptoKey: key,
+                montoArs: Number(montoArs) || 0,
+                montoUsd: Number(montoUsd) || 0,
+                estado: f === fecha ? estado : "proyectado",
+                nota,
+              }
+            );
+          }
+          const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+          const parsed = parseSheetMovements(rows, sheetConfig.mapping, sheetConfig.headerRow, incomeCats, expenseCats);
+          setSheetMovements(parsed.movements);
+          await handleSaveSheetConfig({ ...sheetConfig, lastSyncAt: new Date().toISOString() });
+        },
+      });
+    }
     return true;
   };
 
@@ -1134,7 +1420,42 @@ export default function App() {
     
     const actualizada = { ...existente, income: { ...(existente.income || {}) }, expense: { ...(existente.expense || {}) }, notes: JSON.stringify(currentNotes) };
     const field = tipo === "ingreso" ? "income" : "expense"; delete actualizada[field][key];
-    await supabase.from("cashflow_weeks").upsert(actualizada); fetchData();
+    await supabase.from("cashflow_weeks").upsert(actualizada);
+    await fetchData();
+
+    if (googleAccessToken && sheetConfig?.spreadsheetId && sheetConfig?.sheetName) {
+      const matchingRows = sheetMovements.filter(
+        (m) => m.fecha === fecha && m.tipo === tipo && m.conceptoKey === key
+      );
+      if (matchingRows.length > 0) {
+        setConfirmDialog({
+          variant: "danger",
+          title: "Eliminar fila coincidente en Google Sheets",
+          description: `Se eliminó el movimiento en el sistema local. Se encontraron ${matchingRows.length} fila(s) coincidente(s) en tu Google Sheet:`,
+          items: matchingRows.map((m) => ({
+            label: `Fila #${m.rowNumber} · ${formatDate(m.fecha)}`,
+            value: `${m.conceptoRaw}: $ ${fmt(m.montoArs)}${m.montoUsd ? ` / U$D ${fmt(m.montoUsd)}` : ""}`,
+          })),
+          warning: "Si confirmas, estas filas se eliminarán permanentemente de tu Google Sheet.",
+          confirmLabel: "Eliminar también del Sheet",
+          cancelLabel: "Mantener en el Sheet",
+          onConfirmAction: async () => {
+            let tabId = sheetConfig.sheetId;
+            if (tabId === null || tabId === undefined) {
+              const meta = await fetchSpreadsheetMeta(googleAccessToken, sheetConfig.spreadsheetId);
+              tabId = meta.sheets.find((s) => s.title === sheetConfig.sheetName)?.sheetId;
+            }
+            const descRows = [...matchingRows].sort((a, b) => b.rowNumber - a.rowNumber);
+            for (const row of descRows) {
+              await deleteMovementRowInSheet(googleAccessToken, sheetConfig.spreadsheetId, tabId, row.rowNumber);
+            }
+            const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+            const parsed = parseSheetMovements(rows, sheetConfig.mapping, sheetConfig.headerRow, incomeCats, expenseCats);
+            setSheetMovements(parsed.movements);
+          },
+        });
+      }
+    }
   };
 
   const moverMovimiento = async (origenFecha, destinoFecha, tipo, key, ars, usd) => {
@@ -1196,6 +1517,93 @@ export default function App() {
 
   const incomeCats = useMemo(() => discoverCategories(weeks, BASE_INCOME, "income"), [weeks]);
   const expenseCats = useMemo(() => discoverCategories(weeks, BASE_EXPENSE, "expense"), [weeks]);
+
+  const handleRequestSaveAuditRowToSheet = (rowData) => {
+    if (!googleAccessToken || !sheetConfig?.spreadsheetId || !sheetConfig?.sheetName) return;
+    const isEdit = rowData.mode === "edit" && rowData.rowNumber;
+    setConfirmDialog({
+      title: isEdit ? `Actualizar Fila #${rowData.rowNumber} en Google Sheets` : "Agregar nueva fila a Google Sheets",
+      description: isEdit
+        ? `Se sobrescribirá la fila #${rowData.rowNumber} de la pestaña "${sheetConfig.sheetName}" y se recalculará el Cashflow.`
+        : `Se agregará un nuevo movimiento al final de la pestaña "${sheetConfig.sheetName}" y se recalculará el Cashflow.`,
+      items: [
+        { label: "Fecha", value: formatDate(rowData.fecha) },
+        { label: "Tipo / Concepto", value: `${rowData.tipo === "ingreso" ? "Ingreso" : "Egreso"} · ${rowData.conceptoRaw}` },
+        { label: "Monto ARS / USD", value: `$ ${fmt(rowData.montoArs)} · U$D ${fmt(rowData.montoUsd)}` },
+        { label: "Estado / Nota", value: `${rowData.estado === "real" ? "Ejecutado" : "Proyectado"}${rowData.nota ? ` · ${rowData.nota}` : ""}` },
+      ],
+      confirmLabel: isEdit ? "Confirmar Actualización" : "Confirmar Alta en Sheet",
+      cancelLabel: "Cancelar",
+      onConfirmAction: async () => {
+        if (isEdit) {
+          await updateMovementRowInSheet(
+            googleAccessToken,
+            sheetConfig.spreadsheetId,
+            sheetConfig.sheetName,
+            sheetConfig.mapping,
+            rowData.rowNumber,
+            rowData
+          );
+        } else {
+          await appendMovementRowToSheet(
+            googleAccessToken,
+            sheetConfig.spreadsheetId,
+            sheetConfig.sheetName,
+            sheetConfig.mapping,
+            rowData
+          );
+        }
+        const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+        const parsed = parseSheetMovements(rows, sheetConfig.mapping, sheetConfig.headerRow, incomeCats, expenseCats);
+        setSheetMovements(parsed.movements);
+        const agg = aggregateSheetMovementsToWeeks(parsed.movements);
+        let saldoVal = null;
+        if (sheetConfig.saldoInicialCell) {
+          try {
+            saldoVal = await fetchSingleCellValue(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName, sheetConfig.saldoInicialCell);
+          } catch {}
+        }
+        await applyAggregatedSheetToCashflow(sheetConfig, agg, saldoVal);
+      },
+    });
+  };
+
+  const handleRequestDeleteAuditRowFromSheet = (m) => {
+    if (!googleAccessToken || !sheetConfig?.spreadsheetId || !sheetConfig?.sheetName) return;
+    setConfirmDialog({
+      variant: "danger",
+      title: `Eliminar Fila #${m.rowNumber} en Google Sheets`,
+      description: `Se eliminará permanentemente esta fila de la pestaña "${sheetConfig.sheetName}" y se actualizará el Cashflow.`,
+      items: [
+        { label: "Fila en Sheet", value: `#${m.rowNumber}` },
+        { label: "Fecha", value: formatDate(m.fecha) },
+        { label: "Tipo / Concepto", value: `${m.tipo === "ingreso" ? "Ingreso" : "Egreso"} · ${m.conceptoRaw}` },
+        { label: "Monto ARS / USD", value: `$ ${fmt(m.montoArs)} · U$D ${fmt(m.montoUsd)}` },
+      ],
+      warning: "Esta operación elimina la fila directamente en tu hoja de cálculo de Google Sheets.",
+      confirmLabel: "Eliminar Fila del Sheet",
+      cancelLabel: "Cancelar",
+      onConfirmAction: async () => {
+        let tabId = sheetConfig.sheetId;
+        if (tabId === null || tabId === undefined) {
+          const meta = await fetchSpreadsheetMeta(googleAccessToken, sheetConfig.spreadsheetId);
+          tabId = meta.sheets.find((s) => s.title === sheetConfig.sheetName)?.sheetId;
+        }
+        await deleteMovementRowInSheet(googleAccessToken, sheetConfig.spreadsheetId, tabId, m.rowNumber);
+        const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+        const parsed = parseSheetMovements(rows, sheetConfig.mapping, sheetConfig.headerRow, incomeCats, expenseCats);
+        setSheetMovements(parsed.movements);
+        const agg = aggregateSheetMovementsToWeeks(parsed.movements);
+        let saldoVal = null;
+        if (sheetConfig.saldoInicialCell) {
+          try {
+            saldoVal = await fetchSingleCellValue(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName, sheetConfig.saldoInicialCell);
+          } catch {}
+        }
+        await applyAggregatedSheetToCashflow({ ...sheetConfig, sheetId: tabId }, agg, saldoVal);
+      },
+    });
+  };
   
   const procesadas = useMemo(() => {
     const arqueosDict = {};
@@ -1751,6 +2159,53 @@ export default function App() {
               </div>
             </div>
 
+            {/* BARRA BIDIRECCIONAL GOOGLE SHEETS */}
+            <GoogleSheetsMovimientosBar
+              sheetConfig={sheetConfig}
+              hasAccessToken={Boolean(googleAccessToken)}
+              isLoggingIn={isGoogleLoggingIn}
+              onGoogleSignIn={handleGoogleSignInAction}
+              onManualSync={() => handlePullFromSheet(sheetConfig, { isAuto: false })}
+              syncing={sheetSyncStatus.syncing}
+              lastSyncAt={sheetConfig?.lastSyncAt}
+              sheetMovementsCount={sheetMovements.length}
+              showAudit={showSheetAudit}
+              onToggleAudit={() => setShowSheetAudit((p) => !p)}
+              onIrAConfig={() => setTab("configuracion")}
+              onAddSheetRow={() => {
+                setShowSheetAudit(true);
+                setSheetAuditAddOpen(true);
+              }}
+            />
+
+            {sheetSyncStatus.message && (
+              <div
+                style={{
+                  fontSize: 12.5,
+                  padding: "8px 12px",
+                  borderRadius: 7,
+                  background: sheetSyncStatus.error ? "#FEF2F2" : "#ECFDF5",
+                  border: `1px solid ${sheetSyncStatus.error ? "#FECACA" : "#A7F3D0"}`,
+                  color: sheetSyncStatus.error ? "#991B1B" : "#065F46",
+                  fontWeight: 600,
+                }}
+              >
+                {sheetSyncStatus.message}
+              </div>
+            )}
+
+            {showSheetAudit && googleAccessToken && sheetConfig?.spreadsheetId && (
+              <SheetMovementsAuditPanel
+                movements={sheetMovements}
+                incomeCats={incomeCats}
+                expenseCats={expenseCats}
+                onSaveRowToSheet={handleRequestSaveAuditRowToSheet}
+                onDeleteRowFromSheet={handleRequestDeleteAuditRowFromSheet}
+                externalEditorOpen={sheetAuditAddOpen}
+                onCloseExternalEditor={() => setSheetAuditAddOpen(false)}
+              />
+            )}
+
             {/* MÓDULO IMPORTADOR DE EXCEL DIARIO MATRIZ */}
             {mostrarImportadorMatriz && (
               <ImportadorMatrizExcel
@@ -1797,6 +2252,22 @@ export default function App() {
         {tab === "configuracion" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 20, maxWidth: 1200 }}>
             <div><h2 style={{ margin: "0 0 4px 0", fontFamily: tokens.fontDisplay, fontSize: 22, fontWeight: 600 }}>Configuración</h2></div>
+
+            <GoogleSheetsConnector
+              googleUser={googleUser}
+              hasAccessToken={Boolean(googleAccessToken)}
+              isLoggingIn={isGoogleLoggingIn}
+              onGoogleSignIn={handleGoogleSignInAction}
+              onGoogleLogout={handleGoogleLogoutAction}
+              accessToken={googleAccessToken}
+              sheetConfig={sheetConfig}
+              onSaveSheetConfig={handleSaveSheetConfig}
+              onRequestPullSync={(cfg) => handlePullFromSheet(cfg, { isAuto: false })}
+              syncStatus={sheetSyncStatus}
+              incomeCats={incomeCats}
+              expenseCats={expenseCats}
+            />
+
             <div style={{ display: "grid", gridTemplateColumns: "1.2fr 1fr", gap: 20, alignItems: "start" }}>
                 
                 <div style={{ background: tokens.surface, borderRadius: 10, border: `1px solid ${colorLineaFuerte}`, padding: 22 }}>
@@ -2133,6 +2604,34 @@ export default function App() {
           <span style={{ fontSize: 9.5, fontWeight: tab === "stock" ? 700 : 500, textAlign: "center", lineHeight: 1.1 }}>Stock</span>
         </button>
       </nav>
+      {/* Modal de Confirmación Obligatoria para Google Sheets */}
+      <SheetConfirmModal
+        dialog={confirmDialog}
+        busy={confirmDialogBusy}
+        onCancel={() => {
+          if (!confirmDialogBusy) setConfirmDialog(null);
+        }}
+        onConfirm={async () => {
+          if (!confirmDialog?.onConfirmAction) {
+            setConfirmDialog(null);
+            return;
+          }
+          setConfirmDialogBusy(true);
+          try {
+            await confirmDialog.onConfirmAction();
+            setConfirmDialog(null);
+          } catch (err) {
+            setSheetSyncStatus({
+              syncing: false,
+              message: err?.message || "Ocurrió un error al sincronizar con Google Sheets.",
+              error: true,
+            });
+            setConfirmDialog(null);
+          } finally {
+            setConfirmDialogBusy(false);
+          }
+        }}
+      />
     </div>
   </div>
 );
