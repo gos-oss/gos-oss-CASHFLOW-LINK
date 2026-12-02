@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import * as XLSX from "xlsx";
 
-const LOCAL_STORAGE_KEY = "cf_link_obras_curvas_v11";
+const LOCAL_STORAGE_KEY = "cf_link_obras_curvas_v12";
 
 export default function ProyectosTab({
   tcList = [],
@@ -46,7 +46,7 @@ export default function ProyectosTab({
   const [proyectos, setProyectos] = useState(() => {
     try {
       // Limpiar versiones anteriores obsoletas
-      ["cf_link_obras_curvas_v5", "cf_link_obras_curvas_v6", "cf_link_obras_curvas_v7", "cf_link_obras_curvas_v8", "cf_link_obras_curvas_v9", "cf_link_obras_curvas_v10"].forEach(k => {
+      ["cf_link_obras_curvas_v5", "cf_link_obras_curvas_v6", "cf_link_obras_curvas_v7", "cf_link_obras_curvas_v8", "cf_link_obras_curvas_v9", "cf_link_obras_curvas_v10", "cf_link_obras_curvas_v11"].forEach(k => {
         try { localStorage.removeItem(k); } catch {}
       });
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
@@ -55,9 +55,9 @@ export default function ProyectosTab({
         if (
           Array.isArray(parsed) &&
           parsed.length === 7 &&
-          parsed.some(p => p.id === "duo" && p.saldo_presupuesto === 1226223969) &&
-          parsed.some(p => p.id === "300_infra" && p.saldo_presupuesto === 794603972) &&
-          parsed.some(p => p.id === "mas_duo" && p.saldo_presupuesto === 8454372955)
+          parsed.some(p => p.id === "duo" && p.saldo_presupuesto === 840880705) &&
+          parsed.some(p => p.id === "300_infra" && p.saldo_presupuesto === 823590676) &&
+          parsed.some(p => p.id === "mas_duo" && p.saldo_presupuesto === 8733237344)
         ) {
           return parsed;
         }
