@@ -31,6 +31,7 @@ import CuentasCorrientesTab from "./CuentasCorrientesTab";
 import {
   initGoogleAuth,
   googleSignIn,
+  googleDirectTokenSignIn,
   googleLogout,
 } from "./googleSheetsAuth";
 import {
@@ -970,19 +971,50 @@ export default function App() {
 
   const handleGoogleSignInAction = async () => {
     setIsGoogleLoggingIn(true);
+    setSheetSyncStatus({ syncing: false, message: "", error: false, canTryDirectGsi: false });
     try {
       const res = await googleSignIn();
       if (res) {
         setGoogleUser(res.user);
         setGoogleAccessToken(res.accessToken);
         autoSyncAttemptedRef.current = false;
+        setSheetSyncStatus({ syncing: false, message: "Cuenta Google conectada correctamente.", error: false });
+        return res;
       }
+      return null;
     } catch (err) {
       setSheetSyncStatus({
         syncing: false,
         message: err?.message || "No se pudo completar el inicio de sesión con Google.",
         error: true,
+        canTryDirectGsi: Boolean(err?.canTryDirectGsi),
       });
+      return null;
+    } finally {
+      setIsGoogleLoggingIn(false);
+    }
+  };
+
+  const handleGoogleDirectSignInAction = async () => {
+    setIsGoogleLoggingIn(true);
+    setSheetSyncStatus({ syncing: false, message: "", error: false });
+    try {
+      const res = await googleDirectTokenSignIn();
+      if (res) {
+        setGoogleUser(res.user);
+        setGoogleAccessToken(res.accessToken);
+        autoSyncAttemptedRef.current = false;
+        setSheetSyncStatus({ syncing: false, message: "Sesión directa de Google Sheets conectada.", error: false });
+        return res;
+      }
+      return null;
+    } catch (err) {
+      setSheetSyncStatus({
+        syncing: false,
+        message: err?.message || "No se pudo completar la autorización directa de Google.",
+        error: true,
+      });
+      return null;
     } finally {
       setIsGoogleLoggingIn(false);
     }
@@ -2258,6 +2290,7 @@ export default function App() {
               hasAccessToken={Boolean(googleAccessToken)}
               isLoggingIn={isGoogleLoggingIn}
               onGoogleSignIn={handleGoogleSignInAction}
+              onGoogleDirectSignIn={handleGoogleDirectSignInAction}
               onGoogleLogout={handleGoogleLogoutAction}
               accessToken={googleAccessToken}
               sheetConfig={sheetConfig}

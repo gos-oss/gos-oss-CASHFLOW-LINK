@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { tokens } from "./tokens";
 import {
   DEFAULT_SHEET_CONFIG,
-  extractSpreadsheetId,
+  extractSpreadsheetLinkInfo,
+  hasValidAmountMapping,
   fetchSpreadsheetMeta,
   fetchSheetRawRows,
   fetchSingleCellValue,
@@ -336,6 +337,7 @@ export function GoogleSheetsConnector({
   hasAccessToken,
   isLoggingIn,
   onGoogleSignIn,
+  onGoogleDirectSignIn,
   onGoogleLogout,
   accessToken,
   sheetConfig,
@@ -357,65 +359,42 @@ export function GoogleSheetsConnector({
   const [loadingRows, setLoadingRows] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [detectedSaldo, setDetectedSaldo] = useState(null);
+  const lastSyncedConfigSigRef = useRef("");
 
   useEffect(() => {
-    if (sheetConfig) {
-      setDraftConfig({
-        ...DEFAULT_SHEET_CONFIG,
-        ...sheetConfig,
-        mapping: { ...DEFAULT_SHEET_CONFIG.mapping, ...(sheetConfig.mapping || {}) },
-      });
-      if (sheetConfig.spreadsheetId && !urlInput) {
-        setUrlInput(sheetConfig.spreadsheetId);
-      }
+    if (!sheetConfig) return;
+    const sig = JSON.stringify({
+      spreadsheetId: sheetConfig.spreadsheetId || "",
+      sheetName: sheetConfig.sheetName || "",
+      headerRow: sheetConfig.headerRow || 1,
+      saldoInicialCell: sheetConfig.saldoInicialCell || "",
+      mapping: sheetConfig.mapping || {},
+    });
+    if (sig === lastSyncedConfigSigRef.current) return;
+    lastSyncedConfigSigRef.current = sig;
+    setDraftConfig({
+      ...DEFAULT_SHEET_CONFIG,
+      ...sheetConfig,
+      mapping: { ...DEFAULT_SHEET_CONFIG.mapping, ...(sheetConfig.mapping || {}) },
+    });
+    if (sheetConfig.spreadsheetId) {
+      setUrlInput((prev) => prev || sheetConfig.spreadsheetId);
     }
-  }, [sheetConfig, urlInput]);
+  }, [sheetConfig]);
 
-  const loadSpreadsheet = async (explicitId) => {
-    const targetId = extractSpreadsheetId(explicitId ?? urlInput);
-    if (!targetId) {
-      setErrorMsg("Pega un enlace válido de Google Sheets o su ID.");
-      return;
-    }
-    if (!accessToken) {
-      setErrorMsg("Primero inicia sesión con Google para acceder a tu planilla privada.");
-      return;
-    }
-
-    setErrorMsg("");
-    setLoadingMeta(true);
-    try {
-      const meta = await fetchSpreadsheetMeta(accessToken, targetId);
-      setTabsList(meta.sheets || []);
-      const firstSheet = meta.sheets?.[0];
-      const chosenSheet =
-        meta.sheets.find((s) => s.title === draftConfig.sheetName) || firstSheet;
-
-      const updated = {
-        ...draftConfig,
-        spreadsheetId: targetId,
-        spreadsheetTitle: meta.title,
-        sheetName: chosenSheet?.title || "",
-        sheetId: chosenSheet?.sheetId ?? null,
-      };
-      setDraftConfig(updated);
-
-      if (chosenSheet?.title) {
-        await loadTabPreview(targetId, chosenSheet.title, updated.headerRow, updated);
-      }
-    } catch (err) {
-      setErrorMsg(err.message || "No se pudo leer la planilla.");
-    } finally {
-      setLoadingMeta(false);
-    }
-  };
-
-  const loadTabPreview = async (spreadsheetId, sheetName, headerRow = 1, baseCfg = draftConfig) => {
-    if (!accessToken || !spreadsheetId || !sheetName) return;
+  const loadTabPreview = async (
+    spreadsheetId,
+    sheetName,
+    headerRow = 1,
+    baseCfg = draftConfig,
+    tokenOverride = null
+  ) => {
+    const activeToken = tokenOverride || accessToken;
+    if (!activeToken || !spreadsheetId || !sheetName) return;
     setLoadingRows(true);
     setErrorMsg("");
     try {
-      const rows = await fetchSheetRawRows(accessToken, spreadsheetId, sheetName);
+      const rows = await fetchSheetRawRows(activeToken, spreadsheetId, sheetName);
       setRawRows(rows);
       const hdrIdx = Math.max(0, Number(headerRow || 1) - 1);
       const headers = (rows[hdrIdx] || []).map((v) => String(v ?? "").trim());
@@ -433,7 +412,7 @@ export function GoogleSheetsConnector({
       if (baseCfg?.saldoInicialCell) {
         try {
           const val = await fetchSingleCellValue(
-            accessToken,
+            activeToken,
             spreadsheetId,
             sheetName,
             baseCfg.saldoInicialCell
@@ -447,6 +426,55 @@ export function GoogleSheetsConnector({
       setErrorMsg(err.message || "Error al leer filas de la pestaña.");
     } finally {
       setLoadingRows(false);
+    }
+  };
+
+  const loadSpreadsheet = async (explicitId) => {
+    const linkInfo = extractSpreadsheetLinkInfo(explicitId ?? urlInput);
+    if (!linkInfo.id) {
+      setErrorMsg(linkInfo.error || "Pega un enlace válido de Google Sheets o su ID.");
+      return;
+    }
+
+    let activeToken = accessToken;
+    if (!activeToken) {
+      try {
+        const authRes = await onGoogleSignIn();
+        activeToken = authRes?.accessToken || null;
+      } catch {
+        activeToken = null;
+      }
+      if (!activeToken) {
+        setErrorMsg("Inicia sesión con tu cuenta de Google en la ventana emergente para leer esta planilla privada.");
+        return;
+      }
+    }
+
+    setErrorMsg("");
+    setLoadingMeta(true);
+    try {
+      const meta = await fetchSpreadsheetMeta(activeToken, linkInfo.id);
+      setTabsList(meta.sheets || []);
+      const firstSheet = meta.sheets?.[0];
+      const chosenSheet =
+        meta.sheets.find((s) => s.title === draftConfig.sheetName) || firstSheet;
+
+      const updated = {
+        ...draftConfig,
+        spreadsheetId: linkInfo.id,
+        spreadsheetTitle: meta.title,
+        sheetName: chosenSheet?.title || "",
+        sheetId: chosenSheet?.sheetId ?? null,
+      };
+      setDraftConfig(updated);
+
+      if (chosenSheet?.title) {
+        await loadTabPreview(linkInfo.id, chosenSheet.title, updated.headerRow, updated, activeToken);
+      }
+    } catch (err) {
+      setErrorMsg(err.message || "No se pudo leer la planilla.");
+    } finally {
+      setLoadingMeta(false);
     }
   };
 
@@ -477,19 +505,19 @@ export function GoogleSheetsConnector({
   };
 
   const handleSaveAndSync = async (andSync = false) => {
-    const cleanId = extractSpreadsheetId(urlInput || draftConfig.spreadsheetId);
-    if (!cleanId || !draftConfig.sheetName) {
-      setErrorMsg("Selecciona una planilla y una pestaña antes de guardar.");
+    const linkInfo = extractSpreadsheetLinkInfo(urlInput || draftConfig.spreadsheetId);
+    if (!linkInfo.id || !draftConfig.sheetName) {
+      setErrorMsg(linkInfo.error || "Selecciona una planilla y una pestaña antes de guardar.");
       return;
     }
-    if (draftConfig.mapping.fecha < 0 || draftConfig.mapping.montoArs < 0) {
-      setErrorMsg("Debes mapear al menos la columna de Fecha y Monto principal.");
+    if (draftConfig.mapping.fecha < 0 || !hasValidAmountMapping(draftConfig.mapping)) {
+      setErrorMsg("Debes mapear al menos la columna de Fecha y una columna de importe (ARS, USD, Ingresos o Egresos).");
       return;
     }
 
     const toSave = {
       ...draftConfig,
-      spreadsheetId: cleanId,
+      spreadsheetId: linkInfo.id,
     };
     await onSaveSheetConfig(toSave);
     if (andSync) {
@@ -501,9 +529,11 @@ export function GoogleSheetsConnector({
     { key: "fecha", label: "Fecha *", required: true },
     { key: "tipo", label: "Tipo (Ingreso/Egreso)" },
     { key: "concepto", label: "Concepto / Rubro" },
-    { key: "montoArs", label: "Monto ARS / Principal *", required: true },
+    { key: "montoArs", label: "Monto ARS / Único" },
     { key: "montoUsd", label: "Monto USD (Opcional)" },
-    { key: "moneda", label: "Columna Moneda (Opcional)" },
+    { key: "montoIngreso", label: "Col. Ingresos (Opcional)" },
+    { key: "montoEgreso", label: "Col. Egresos (Opcional)" },
+    { key: "moneda", label: "Col. Moneda (Opcional)" },
     { key: "estado", label: "Estado (Real / Proy.)" },
     { key: "nota", label: "Nota / Comprobante" },
   ];
@@ -627,23 +657,46 @@ export function GoogleSheetsConnector({
         </div>
       )}
 
-      {errorMsg && (
+      {(errorMsg || syncStatus?.message) && (
         <div
           style={{
             marginTop: 12,
-            background: "#FEF2F2",
-            border: "1px solid #FECACA",
-            color: "#991B1B",
+            background: errorMsg || syncStatus?.error ? "#FEF2F2" : "#ECFDF5",
+            border: `1px solid ${errorMsg || syncStatus?.error ? "#FECACA" : "#A7F3D0"}`,
+            color: errorMsg || syncStatus?.error ? "#991B1B" : "#065F46",
             borderRadius: 7,
             padding: "10px 14px",
             fontSize: 12.5,
             display: "flex",
             alignItems: "center",
-            gap: 8,
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 10,
           }}
         >
-          <AlertTriangle size={16} />
-          <span>{errorMsg}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {errorMsg || syncStatus?.error ? <AlertTriangle size={16} /> : <CheckCircle2 size={16} />}
+            <span>{errorMsg || syncStatus?.message}</span>
+          </div>
+          {syncStatus?.canTryDirectGsi && onGoogleDirectSignIn && !hasAccessToken && (
+            <button
+              type="button"
+              onClick={onGoogleDirectSignIn}
+              style={{
+                background: tokens.ink,
+                color: "#FFFFFF",
+                border: "none",
+                borderRadius: 6,
+                padding: "6px 12px",
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: "pointer",
+                whiteSpace: "nowrap",
+              }}
+            >
+              Acceso directo Google
+            </button>
+          )}
         </div>
       )}
 
@@ -673,7 +726,16 @@ export function GoogleSheetsConnector({
           <input
             type="text"
             value={urlInput}
-            onChange={(e) => setUrlInput(e.target.value)}
+            onChange={(e) => {
+              setUrlInput(e.target.value);
+              if (errorMsg) setErrorMsg("");
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                loadSpreadsheet();
+              }
+            }}
             placeholder="https://docs.google.com/spreadsheets/d/1ABC.../edit"
             style={inputStyle}
           />
@@ -681,24 +743,24 @@ export function GoogleSheetsConnector({
         <button
           type="button"
           onClick={() => loadSpreadsheet()}
-          disabled={loadingMeta || !hasAccessToken}
+          disabled={loadingMeta || isLoggingIn}
           style={{
             display: "inline-flex",
             alignItems: "center",
             gap: 6,
             padding: "9px 16px",
-            background: hasAccessToken ? tokens.ink : "#94A3B8",
+            background: tokens.ink,
             color: "#FFFFFF",
             border: "none",
             borderRadius: 6,
             fontWeight: 600,
             fontSize: 13,
-            cursor: hasAccessToken ? "pointer" : "not-allowed",
+            cursor: loadingMeta || isLoggingIn ? "wait" : "pointer",
             height: 36,
           }}
         >
-          {loadingMeta ? <Loader2 size={15} /> : <Link2 size={15} color={tokens.gold} />}
-          {loadingMeta ? "Leyendo..." : "Cargar Planilla"}
+          {loadingMeta || isLoggingIn ? <Loader2 size={15} /> : <Link2 size={15} color={tokens.gold} />}
+          {isLoggingIn ? "Conectando..." : loadingMeta ? "Leyendo..." : hasAccessToken ? "Cargar Planilla" : "Conectar y Cargar Planilla"}
         </button>
       </div>
 
@@ -999,12 +1061,6 @@ export function GoogleSheetsConnector({
               </button>
             </div>
           </div>
-
-          {syncStatus?.message && (
-            <div style={{ fontSize: 12, color: syncStatus.error ? tokens.negative : tokens.positive, fontWeight: 600 }}>
-              {syncStatus.message}
-            </div>
-          )}
         </div>
       )}
     </div>

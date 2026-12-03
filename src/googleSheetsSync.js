@@ -19,19 +19,46 @@ export const DEFAULT_SHEET_CONFIG = {
     concepto: -1,
     montoArs: -1,
     montoUsd: -1,
+    montoIngreso: -1,
+    montoEgreso: -1,
     moneda: -1,
     estado: -1,
     nota: -1,
   },
 };
 
-export function extractSpreadsheetId(input) {
+export function extractSpreadsheetLinkInfo(input) {
   const raw = String(input || "").trim();
-  if (!raw) return "";
-  const urlMatch = raw.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
-  if (urlMatch && urlMatch[1]) return urlMatch[1];
+  if (!raw) return { id: "", error: "" };
+
+  if (/\/spreadsheets\/(?:u\/\d+\/)?d\/e\/2PACX-/i.test(raw)) {
+    return {
+      id: "",
+      error:
+        "Ese enlace es de 'Publicar en la web' (/d/e/2PACX-...). Copia la URL normal del navegador mientras editas la planilla (/spreadsheets/d/ID/edit).",
+    };
+  }
+
+  const sheetMatch = raw.match(/\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9-_]+)/);
+  if (sheetMatch && sheetMatch[1]) return { id: sheetMatch[1], error: "" };
+
+  const driveMatch = raw.match(/\/file\/d\/([a-zA-Z0-9-_]+)/);
+  if (driveMatch && driveMatch[1]) return { id: driveMatch[1], error: "" };
+
+  const queryMatch = raw.match(/[?&]id=([a-zA-Z0-9-_]{15,})/);
+  if (queryMatch && queryMatch[1]) return { id: queryMatch[1], error: "" };
+
   const idMatch = raw.match(/^[a-zA-Z0-9-_]{15,}$/);
-  return idMatch ? raw : "";
+  if (idMatch) return { id: raw, error: "" };
+
+  return {
+    id: "",
+    error: "Pega la URL completa de Google Sheets (https://docs.google.com/spreadsheets/d/...) o su ID.",
+  };
+}
+
+export function extractSpreadsheetId(input) {
+  return extractSpreadsheetLinkInfo(input).id;
 }
 
 export function columnIndexToLetter(index) {
@@ -75,7 +102,15 @@ async function sheetsFetch(accessToken, url, options = {}) {
 
   const json = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = json?.error?.message || `Error HTTP ${res.status} en Google Sheets API`;
+    const rawMsg = json?.error?.message || `Error HTTP ${res.status} en Google Sheets API`;
+    let msg = rawMsg;
+    if (res.status === 403) {
+      msg = `Permiso denegado en Google Sheets (${rawMsg}). Verifica que estés conectado con la cuenta de Google que tiene acceso a esa planilla.`;
+    } else if (res.status === 404) {
+      msg = "No se encontró la planilla o pestaña. Verifica que la URL o el ID del Google Sheet sean correctos.";
+    } else if (res.status === 400 && /not supported for this document/i.test(rawMsg)) {
+      msg = "Este archivo está guardado como .xlsx en Drive y no es un Google Sheet nativo. Ábrelo en Google Sheets y elige 'Archivo → Guardar como hoja de cálculo de Google'.";
+    }
     const err = new Error(msg);
     err.status = res.status;
     throw err;
@@ -148,7 +183,6 @@ export function parseSheetDate(rawVal) {
   const s = String(rawVal).trim();
   if (!s) return null;
 
-  // YYYY-MM-DD o YYYY/MM/DD
   const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
   if (isoMatch) {
     const y = Number(isoMatch[1]);
@@ -159,7 +193,6 @@ export function parseSheetDate(rawVal) {
     }
   }
 
-  // DD/MM/YYYY o DD-MM-YYYY o DD/MM/YY
   const dmyMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})$/);
   if (dmyMatch) {
     const d = Number(dmyMatch[1]);
@@ -171,7 +204,6 @@ export function parseSheetDate(rawVal) {
     }
   }
 
-  // DD-mes-YYYY o DD/mes/YY (ej: 16-sep-2026)
   const txtMatch = s.toLowerCase().match(/^(\d{1,2})[-/\s]+([a-záéíóú]+)(?:[-/\s]+(\d{2,4}))?$/i);
   if (txtMatch) {
     const d = Number(txtMatch[1]);
@@ -212,9 +244,11 @@ export function detectColumnMapping(headers = []) {
   const concepto = findCol(["concepto", "rubro", "categoria", "detalle", "descripcion", "item", "cuenta"]);
   const montoUsd = findCol(["usd", "u$d", "u$s", "dolar", "dolares"]);
   const moneda = findCol(["moneda", "divisa", "currency"]);
+  const montoIngreso = findCol(["ingreso", "ingresos", "entrada", "credito", "haber", "cobro"], ["tipo"]);
+  const montoEgreso = findCol(["egreso", "egresos", "salida", "debito", "debe", "pago", "gasto"], ["tipo"]);
   const montoArs = findCol(
     ["ars", "pesos", "monto", "importe", "valor", "$", "total"],
-    ["usd", "u$d", "u$s", "dolar", "acum", "saldo"]
+    ["usd", "u$d", "u$s", "dolar", "acum", "saldo", "ingreso", "egreso"]
   );
   const estado = findCol(["estado", "status", "situacion", "pagado", "confirmado"]);
   const nota = findCol(["nota", "obs", "observacion", "comentario", "comprobante", "referencia", "banco"]);
@@ -225,6 +259,8 @@ export function detectColumnMapping(headers = []) {
     concepto,
     montoArs,
     montoUsd,
+    montoIngreso,
+    montoEgreso,
     moneda,
     estado,
     nota,
@@ -348,6 +384,15 @@ export function normalizeEstado(rawEstado, fechaIso, todayIso) {
   return fechaIso && todayIso && fechaIso <= todayIso ? "real" : "proyectado";
 }
 
+export function hasValidAmountMapping(mapping = {}) {
+  return (
+    mapping.montoArs >= 0 ||
+    mapping.montoUsd >= 0 ||
+    mapping.montoIngreso >= 0 ||
+    mapping.montoEgreso >= 0
+  );
+}
+
 export function parseSheetMovements(
   rows,
   mapping,
@@ -388,17 +433,29 @@ export function parseSheetMovements(
       continue;
     }
 
+    const rawIngCol = mapping.montoIngreso >= 0 ? parsearNumeroExcel(row[mapping.montoIngreso]) : 0;
+    const rawEgrCol = mapping.montoEgreso >= 0 ? parsearNumeroExcel(row[mapping.montoEgreso]) : 0;
     const rawArs = mapping.montoArs >= 0 ? parsearNumeroExcel(row[mapping.montoArs]) : 0;
     const rawUsd = mapping.montoUsd >= 0 ? parsearNumeroExcel(row[mapping.montoUsd]) : 0;
     const rawMoneda = mapping.moneda >= 0 ? normalizeHeader(row[mapping.moneda]) : "";
 
     let montoArs = rawArs;
     let montoUsd = rawUsd;
+    let tipoFromSplitCols = null;
 
-    // Si el Sheet usa una única columna "Monto" + una columna "Moneda" (ARS / USD)
+    if (mapping.montoIngreso >= 0 || mapping.montoEgreso >= 0) {
+      if (Math.abs(rawIngCol) > 0) {
+        tipoFromSplitCols = "ingreso";
+        if (montoArs === 0 && montoUsd === 0) montoArs = Math.abs(rawIngCol);
+      } else if (Math.abs(rawEgrCol) > 0) {
+        tipoFromSplitCols = "egreso";
+        if (montoArs === 0 && montoUsd === 0) montoArs = Math.abs(rawEgrCol);
+      }
+    }
+
     if (mapping.moneda >= 0 && mapping.montoUsd < 0 && rawMoneda) {
       if (rawMoneda.includes("usd") || rawMoneda.includes("u$d") || rawMoneda.includes("dolar")) {
-        montoUsd = rawArs;
+        montoUsd = montoArs;
         montoArs = 0;
       }
     }
@@ -410,7 +467,7 @@ export function parseSheetMovements(
 
     const rawTipo = mapping.tipo >= 0 ? row[mapping.tipo] : "";
     const signedHint = montoArs !== 0 ? montoArs : montoUsd;
-    const tipo = normalizeTipo(rawTipo, signedHint);
+    const tipo = tipoFromSplitCols || normalizeTipo(rawTipo, signedHint);
 
     montoArs = Math.abs(montoArs);
     montoUsd = Math.abs(montoUsd);
@@ -549,6 +606,15 @@ export function buildSheetRowValues(movement, mapping, minLength = 8) {
   if (mapping.fecha >= 0) row[mapping.fecha] = formatIsoToSheetDate(movement.fecha);
   if (mapping.tipo >= 0) row[mapping.tipo] = movement.tipo === "ingreso" ? "Ingreso" : "Egreso";
   if (mapping.concepto >= 0) row[mapping.concepto] = movement.conceptoRaw || movement.conceptoKey || "";
+
+  if (mapping.montoIngreso >= 0 || mapping.montoEgreso >= 0) {
+    const val = Number(movement.montoArs || 0) || Number(movement.montoUsd || 0);
+    if (movement.tipo === "ingreso" && mapping.montoIngreso >= 0) {
+      row[mapping.montoIngreso] = val;
+    } else if (movement.tipo === "egreso" && mapping.montoEgreso >= 0) {
+      row[mapping.montoEgreso] = val;
+    }
+  }
 
   if (mapping.moneda >= 0 && mapping.montoUsd < 0 && mapping.montoArs >= 0) {
     const usaUsd = Number(movement.montoUsd || 0) > 0 && Number(movement.montoArs || 0) === 0;
