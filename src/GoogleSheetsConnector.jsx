@@ -7,8 +7,9 @@ import {
   fetchSpreadsheetMeta,
   fetchSheetRawRows,
   fetchSingleCellValue,
+  detectSheetStructure,
   detectColumnMapping,
-  parseSheetMovements,
+  parseSheetAuto,
   aggregateSheetMovementsToWeeks,
   columnIndexToLetter,
 } from "./googleSheetsSync";
@@ -366,6 +367,10 @@ export function GoogleSheetsConnector({
     const sig = JSON.stringify({
       spreadsheetId: sheetConfig.spreadsheetId || "",
       sheetName: sheetConfig.sheetName || "",
+      sheetFormat: sheetConfig.sheetFormat || "auto",
+      dateRow: sheetConfig.dateRow || 1,
+      conceptCol: sheetConfig.conceptCol ?? 0,
+      sectionFilter: sheetConfig.sectionFilter || "CASH LINK",
       headerRow: sheetConfig.headerRow || 1,
       saldoInicialCell: sheetConfig.saldoInicialCell || "",
       mapping: sheetConfig.mapping || {},
@@ -396,16 +401,63 @@ export function GoogleSheetsConnector({
     try {
       const rows = await fetchSheetRawRows(activeToken, spreadsheetId, sheetName);
       setRawRows(rows);
-      const hdrIdx = Math.max(0, Number(headerRow || 1) - 1);
-      const headers = (rows[hdrIdx] || []).map((v) => String(v ?? "").trim());
+      const struct = detectSheetStructure(rows);
+      const chosenFormat =
+        baseCfg?.sheetFormat && baseCfg.sheetFormat !== "auto"
+          ? baseCfg.sheetFormat
+          : struct.format;
+
+      const resolvedHeaderRow =
+        struct.format === "tabular" && baseCfg?.headerRow > 1
+          ? Number(baseCfg.headerRow)
+          : struct.headerRow || Number(headerRow || 1);
+
+      const resolvedDateRow =
+        baseCfg?.dateRow > 1 && baseCfg?.sheetFormat === "matriz"
+          ? Number(baseCfg.dateRow)
+          : struct.dateRow || 1;
+
+      const headersRow = (rows[Math.max(0, resolvedHeaderRow - 1)] || []).map((v) =>
+        String(v ?? "").trim()
+      );
       const currentMapping = baseCfg?.mapping || {};
       const hasMapped = Object.values(currentMapping).some((idx) => typeof idx === "number" && idx >= 0);
-      const nextMapping = hasMapped ? currentMapping : detectColumnMapping(headers);
+      const nextMapping = hasMapped ? currentMapping : detectColumnMapping(headersRow);
+
+      let nextSectionFilter = baseCfg?.sectionFilter || "CASH LINK";
+      if (chosenFormat === "matriz") {
+        const probe = parseSheetAuto(
+          rows,
+          {
+            ...baseCfg,
+            sheetFormat: "matriz",
+            dateRow: resolvedDateRow,
+            conceptCol: baseCfg?.conceptCol ?? struct.conceptCol ?? 0,
+            sectionFilter: "ALL",
+          },
+          incomeCats,
+          expenseCats
+        );
+        const secNames = (probe.sections || []).map((s) => s.name);
+        if (secNames.length > 0 && nextSectionFilter !== "ALL") {
+          const exists = secNames.some(
+            (n) => n.toUpperCase() === String(nextSectionFilter).toUpperCase()
+          );
+          if (!exists) {
+            nextSectionFilter =
+              secNames.find((n) => n.toUpperCase().includes("LINK")) || secNames[0];
+          }
+        }
+      }
 
       setDraftConfig((prev) => ({
         ...prev,
         sheetName,
-        headerRow: Number(headerRow || 1),
+        sheetFormat: baseCfg?.sheetFormat || "auto",
+        dateRow: resolvedDateRow,
+        conceptCol: baseCfg?.conceptCol ?? struct.conceptCol ?? 0,
+        sectionFilter: nextSectionFilter,
+        headerRow: resolvedHeaderRow,
         mapping: nextMapping,
       }));
 
@@ -421,6 +473,8 @@ export function GoogleSheetsConnector({
         } catch {
           setDetectedSaldo(null);
         }
+      } else {
+        setDetectedSaldo(null);
       }
     } catch (err) {
       setErrorMsg(err.message || "Error al leer filas de la pestaña.");
@@ -478,25 +532,44 @@ export function GoogleSheetsConnector({
     }
   };
 
+  const detectedStructure = useMemo(() => detectSheetStructure(rawRows), [rawRows]);
+  const effectiveFormat =
+    draftConfig.sheetFormat && draftConfig.sheetFormat !== "auto"
+      ? draftConfig.sheetFormat
+      : detectedStructure.format;
+
   const headers = useMemo(() => {
     const idx = Math.max(0, Number(draftConfig.headerRow || 1) - 1);
     return (rawRows[idx] || []).map((v) => String(v ?? "").trim());
   }, [rawRows, draftConfig.headerRow]);
 
   const previewParsed = useMemo(() => {
-    if (!rawRows.length) return { movements: [], skipped: [] };
-    return parseSheetMovements(
+    if (!rawRows.length) {
+      return {
+        format: effectiveFormat,
+        movements: [],
+        skipped: [],
+        sections: [],
+        dateColumns: [],
+        saldoInicialVal: null,
+        detectedTC: null,
+        fechaCorte: null,
+      };
+    }
+    return parseSheetAuto(
       rawRows,
-      draftConfig.mapping,
-      draftConfig.headerRow,
+      {
+        ...draftConfig,
+        sheetFormat: effectiveFormat,
+      },
       incomeCats,
       expenseCats
     );
-  }, [rawRows, draftConfig.mapping, draftConfig.headerRow, incomeCats, expenseCats]);
+  }, [rawRows, draftConfig, effectiveFormat, incomeCats, expenseCats]);
 
   const previewAgg = useMemo(
-    () => aggregateSheetMovementsToWeeks(previewParsed.movements),
-    [previewParsed.movements]
+    () => aggregateSheetMovementsToWeeks(previewParsed.movements, previewParsed.dateColumns || []),
+    [previewParsed.movements, previewParsed.dateColumns]
   );
 
   const handleAutoDetect = () => {
@@ -510,7 +583,13 @@ export function GoogleSheetsConnector({
       setErrorMsg(linkInfo.error || "Selecciona una planilla y una pestaña antes de guardar.");
       return;
     }
-    if (draftConfig.mapping.fecha < 0 || !hasValidAmountMapping(draftConfig.mapping)) {
+
+    if (effectiveFormat === "matriz") {
+      if (rawRows.length > 0 && (!previewParsed.dateColumns || previewParsed.dateColumns.length === 0)) {
+        setErrorMsg("No se detectaron columnas con fechas en la fila indicada. Ajusta 'Fila de Fechas'.");
+        return;
+      }
+    } else if (draftConfig.mapping.fecha < 0 || !hasValidAmountMapping(draftConfig.mapping)) {
       setErrorMsg("Debes mapear al menos la columna de Fecha y una columna de importe (ARS, USD, Ingresos o Egresos).");
       return;
     }
@@ -518,6 +597,8 @@ export function GoogleSheetsConnector({
     const toSave = {
       ...draftConfig,
       spreadsheetId: linkInfo.id,
+      dateRow: draftConfig.dateRow || detectedStructure.dateRow || 1,
+      conceptCol: draftConfig.conceptCol ?? detectedStructure.conceptCol ?? 0,
     };
     await onSaveSheetConfig(toSave);
     if (andSync) {
@@ -776,7 +857,7 @@ export function GoogleSheetsConnector({
             gap: 16,
           }}
         >
-          <div style={{ display: "grid", gridTemplateColumns: "1.4fr 0.6fr 1fr", gap: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1.3fr 0.8fr 0.6fr 0.9fr", gap: 12 }}>
             <div>
               <label style={{ display: "block", fontSize: 10.5, color: tokens.textFaint, fontWeight: 700, textTransform: "uppercase", marginBottom: 5 }}>
                 Pestaña del Cash {draftConfig.spreadsheetTitle ? `(${draftConfig.spreadsheetTitle})` : ""}
@@ -790,10 +871,11 @@ export function GoogleSheetsConnector({
                       ...draftConfig,
                       sheetName: e.target.value,
                       sheetId: selected?.sheetId ?? null,
+                      sheetFormat: "auto",
                       mapping: DEFAULT_SHEET_CONFIG.mapping,
                     };
                     setDraftConfig(next);
-                    loadTabPreview(draftConfig.spreadsheetId, e.target.value, draftConfig.headerRow, next);
+                    loadTabPreview(draftConfig.spreadsheetId, e.target.value, 1, next);
                   }}
                   style={inputStyle}
                 >
@@ -815,21 +897,45 @@ export function GoogleSheetsConnector({
 
             <div>
               <label style={{ display: "block", fontSize: 10.5, color: tokens.textFaint, fontWeight: 700, textTransform: "uppercase", marginBottom: 5 }}>
-                Fila Encabezados
+                Formato de Hoja
+              </label>
+              <select
+                value={draftConfig.sheetFormat || "auto"}
+                onChange={(e) =>
+                  setDraftConfig((prev) => ({
+                    ...prev,
+                    sheetFormat: e.target.value,
+                    dateRow: prev.dateRow > 1 ? prev.dateRow : detectedStructure.dateRow || 1,
+                  }))
+                }
+                style={inputStyle}
+              >
+                <option value="auto">
+                  Auto ({detectedStructure.format === "matriz" ? "Matriz Horizontal" : "Tabla de Mov."})
+                </option>
+                <option value="matriz">Matriz Horizontal (Fechas en cols)</option>
+                <option value="tabular">Tabla de Movimientos (1 fila = 1 mov.)</option>
+              </select>
+            </div>
+
+            <div>
+              <label style={{ display: "block", fontSize: 10.5, color: tokens.textFaint, fontWeight: 700, textTransform: "uppercase", marginBottom: 5 }}>
+                {effectiveFormat === "matriz" ? "Fila de Fechas" : "Fila Encabezados"}
               </label>
               <input
                 type="number"
                 min={1}
                 max={30}
-                value={draftConfig.headerRow}
+                value={effectiveFormat === "matriz" ? draftConfig.dateRow || detectedStructure.dateRow || 1 : draftConfig.headerRow || 1}
                 onChange={(e) => {
-                  const hr = Math.max(1, Number(e.target.value) || 1);
-                  setDraftConfig((prev) => ({ ...prev, headerRow: hr }));
-                  if (rawRows.length > 0) {
-                    const hdrs = (rawRows[hr - 1] || []).map((v) => String(v ?? "").trim());
+                  const rowNum = Math.max(1, Number(e.target.value) || 1);
+                  if (effectiveFormat === "matriz") {
+                    setDraftConfig((prev) => ({ ...prev, dateRow: rowNum }));
+                  } else {
+                    const hdrs = (rawRows[rowNum - 1] || []).map((v) => String(v ?? "").trim());
                     setDraftConfig((prev) => ({
                       ...prev,
-                      headerRow: hr,
+                      headerRow: rowNum,
                       mapping: detectColumnMapping(hdrs),
                     }));
                   }
@@ -846,19 +952,85 @@ export function GoogleSheetsConnector({
                 type="text"
                 value={draftConfig.saldoInicialCell}
                 onChange={(e) => setDraftConfig((prev) => ({ ...prev, saldoInicialCell: e.target.value }))}
-                placeholder="Ej: B2 o Arqueo!C2"
+                placeholder={effectiveFormat === "matriz" ? "Auto desde matriz" : "Ej: B2 o Arqueo!C2"}
                 style={{ ...inputStyle, fontFamily: tokens.fontMono }}
               />
-              {detectedSaldo !== null && (
+              {(detectedSaldo !== null || previewParsed.saldoInicialVal !== null) && (
                 <span style={{ fontSize: 11, color: tokens.positive, fontWeight: 600 }}>
-                  Detectado: $ {fmtNum(detectedSaldo)}
+                  Detectado: $ {fmtNum(detectedSaldo !== null ? detectedSaldo : previewParsed.saldoInicialVal)}
                 </span>
               )}
             </div>
           </div>
 
-          {/* Mapeo de Columnas */}
-          {headers.length > 0 && (
+          {/* Configuración de Matriz Horizontal (cuando la hoja tiene fechas por columna) */}
+          {rawRows.length > 0 && effectiveFormat === "matriz" && (
+            <div style={{ background: "#F0FDF4", border: "1px solid #BBF7D0", borderRadius: 8, padding: 14 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <CheckCircle2 size={16} color="#059669" />
+                  <span style={{ fontSize: 12.5, fontWeight: 700, color: "#065F46" }}>
+                    Matriz Horizontal Diaria detectada ({previewParsed.dateColumns?.length || 0} días en fila {draftConfig.dateRow || detectedStructure.dateRow})
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 12, fontSize: 11.5, fontFamily: tokens.fontMono, color: "#065F46" }}>
+                  {previewParsed.fechaCorte && (
+                    <span>Corte: <strong>{fmtDate(previewParsed.fechaCorte)}</strong></span>
+                  )}
+                  {previewParsed.detectedTC && (
+                    <span>TC USD Sheet: <strong>$ {fmtNum(previewParsed.detectedTC)}</strong></span>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1.4fr 0.8fr 1fr", gap: 12, alignItems: "end" }}>
+                <div>
+                  <label style={{ display: "block", fontSize: 10.5, color: "#065F46", fontWeight: 700, textTransform: "uppercase", marginBottom: 4 }}>
+                    Bloque / Caja del Sheet a sincronizar
+                  </label>
+                  <select
+                    value={draftConfig.sectionFilter || "CASH LINK"}
+                    onChange={(e) => setDraftConfig((prev) => ({ ...prev, sectionFilter: e.target.value }))}
+                    style={inputStyle}
+                  >
+                    {(previewParsed.sections || []).map((sec) => (
+                      <option key={sec.name} value={sec.name}>
+                        {sec.name}
+                        {sec.saldoInicial !== null ? ` (Saldo Inicial: $ ${fmtNum(sec.saldoInicial)})` : ""}
+                      </option>
+                    ))}
+                    <option value="ALL">
+                      CONSOLIDADO (Suma de todos los bloques sin duplicar totales)
+                    </option>
+                  </select>
+                </div>
+
+                <div>
+                  <label style={{ display: "block", fontSize: 10.5, color: "#065F46", fontWeight: 700, textTransform: "uppercase", marginBottom: 4 }}>
+                    Columna de Conceptos
+                  </label>
+                  <select
+                    value={draftConfig.conceptCol ?? 0}
+                    onChange={(e) => setDraftConfig((prev) => ({ ...prev, conceptCol: Number(e.target.value) }))}
+                    style={inputStyle}
+                  >
+                    {[0, 1, 2, 3, 4].map((ci) => (
+                      <option key={ci} value={ci}>
+                        Columna {columnIndexToLetter(ci)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div style={{ background: "#FFFFFF", border: "1px solid #A7F3D0", borderRadius: 6, padding: "7px 11px", fontSize: 11.5, color: "#065F46" }}>
+                  Lectura directa de celdas diarias y saldo inicial del bloque elegido. Las columnas de totales mensuales y el bloque Consolidado del pie se omiten para no duplicar.
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Mapeo de Columnas (solo en modo Tabla tradicional) */}
+          {headers.length > 0 && effectiveFormat === "tabular" && (
             <div style={{ background: tokens.paper, border: "1px solid #DCE1E8", borderRadius: 8, padding: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
                 <span style={{ fontSize: 12, fontWeight: 700, color: tokens.ink }}>
@@ -935,6 +1107,9 @@ export function GoogleSheetsConnector({
               >
                 <div style={{ fontSize: 12.5, fontWeight: 700, color: tokens.ink }}>
                   Vista previa: {previewParsed.movements.length} movimientos válidos en {previewAgg.fechasUnicas} días
+                  {effectiveFormat === "matriz" && draftConfig.sectionFilter
+                    ? ` · ${draftConfig.sectionFilter === "ALL" ? "Consolidado" : draftConfig.sectionFilter}`
+                    : ""}
                 </div>
                 <div style={{ display: "flex", gap: 14, fontSize: 12, fontFamily: tokens.fontMono }}>
                   <span style={{ color: tokens.positive, fontWeight: 700 }}>
@@ -943,7 +1118,7 @@ export function GoogleSheetsConnector({
                   <span style={{ color: tokens.negative, fontWeight: 700 }}>
                     Egr: $ {fmtNum(previewAgg.totalEgresosArs)}
                   </span>
-                  {previewParsed.skipped.length > 0 && (
+                  {(previewParsed.skipped || []).length > 0 && (
                     <span style={{ color: tokens.gold }}>
                       ({previewParsed.skipped.length} filas omitidas)
                     </span>
@@ -955,7 +1130,8 @@ export function GoogleSheetsConnector({
                 <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                   <thead>
                     <tr style={{ background: "#F1F5F9", color: tokens.textMuted, textAlign: "left" }}>
-                      <th style={{ padding: "7px 10px" }}>Fila</th>
+                      <th style={{ padding: "7px 10px" }}>{effectiveFormat === "matriz" ? "Celda" : "Fila"}</th>
+                      {effectiveFormat === "matriz" && <th style={{ padding: "7px 10px" }}>Bloque</th>}
                       <th style={{ padding: "7px 10px" }}>Fecha</th>
                       <th style={{ padding: "7px 10px" }}>Tipo</th>
                       <th style={{ padding: "7px 10px" }}>Concepto Sheet</th>
@@ -966,11 +1142,16 @@ export function GoogleSheetsConnector({
                     </tr>
                   </thead>
                   <tbody>
-                    {previewParsed.movements.slice(0, 6).map((m) => (
+                    {previewParsed.movements.slice(0, 8).map((m) => (
                       <tr key={m.id} style={{ borderTop: "1px solid #E2E8F0" }}>
                         <td style={{ padding: "6px 10px", fontFamily: tokens.fontMono, color: tokens.textFaint }}>
-                          #{m.rowNumber}
+                          {m.cellA1 || `#${m.rowNumber}`}
                         </td>
+                        {effectiveFormat === "matriz" && (
+                          <td style={{ padding: "6px 10px", fontSize: 11, fontWeight: 600, color: tokens.textMuted }}>
+                            {m.sectionName}
+                          </td>
+                        )}
                         <td style={{ padding: "6px 10px", fontFamily: tokens.fontMono }}>{fmtDate(m.fecha)}</td>
                         <td
                           style={{
@@ -1159,6 +1340,9 @@ export function GoogleSheetsMovimientosBar({
           <FileSpreadsheet size={14} />
           <span>
             {sheetConfig.spreadsheetTitle || "Google Sheet"} · {sheetConfig.sheetName}
+            {sheetConfig.sectionFilter && sheetConfig.sheetFormat !== "tabular"
+              ? ` · ${sheetConfig.sectionFilter === "ALL" ? "Consolidado" : sheetConfig.sectionFilter}`
+              : ""}
           </span>
         </div>
 
@@ -1170,7 +1354,7 @@ export function GoogleSheetsMovimientosBar({
 
         {sheetMovementsCount > 0 && (
           <span style={{ fontSize: 11.5, fontFamily: tokens.fontMono, color: tokens.ink, fontWeight: 600 }}>
-            {sheetMovementsCount} filas leídas
+            {sheetMovementsCount} celdas/movimientos leídos
           </span>
         )}
       </div>
@@ -1224,7 +1408,7 @@ export function GoogleSheetsMovimientosBar({
               }}
             >
               <Eye size={13} />
-              {showAudit ? "Ocultar Filas del Sheet" : `Ver Filas del Sheet (${sheetMovementsCount})`}
+              {showAudit ? "Ocultar Detalle del Sheet" : `Ver Detalle del Sheet (${sheetMovementsCount})`}
             </button>
 
             <button
@@ -1244,7 +1428,7 @@ export function GoogleSheetsMovimientosBar({
                 cursor: "pointer",
               }}
             >
-              <Plus size={13} /> Fila en Sheet
+              <Plus size={13} /> Cargar / Editar en Sheet
             </button>
           </>
         )}
@@ -1258,6 +1442,8 @@ export function GoogleSheetsMovimientosBar({
 // ============================================================================
 export function SheetMovementsAuditPanel({
   movements = [],
+  sheetFormat = "tabular",
+  conceptRows = [],
   incomeCats = [],
   expenseCats = [],
   onSaveRowToSheet,
@@ -1273,16 +1459,20 @@ export function SheetMovementsAuditPanel({
     if (externalEditorOpen) {
       setEditingRow({
         mode: "add",
+        sheetFormat,
         fecha: new Date().toISOString().slice(0, 10),
         tipo: "ingreso",
-        conceptoRaw: incomeCats[0]?.label || "Cobranzas cuotas",
+        conceptoRaw:
+          conceptRows.find((c) => c.tipo === "ingreso")?.conceptoRaw ||
+          incomeCats[0]?.label ||
+          "Cobranzas cuotas",
         montoArs: "",
         montoUsd: "",
         estado: "proyectado",
         nota: "",
       });
     }
-  }, [externalEditorOpen, incomeCats]);
+  }, [externalEditorOpen, incomeCats, sheetFormat, conceptRows]);
 
   const filtrados = useMemo(() => {
     const q = busqueda.trim().toLowerCase();
@@ -1291,6 +1481,8 @@ export function SheetMovementsAuditPanel({
       if (!q) return true;
       return (
         String(m.conceptoRaw || "").toLowerCase().includes(q) ||
+        String(m.sectionName || "").toLowerCase().includes(q) ||
+        String(m.cellA1 || "").toLowerCase().includes(q) ||
         String(m.nota || "").toLowerCase().includes(q) ||
         String(m.fecha || "").includes(q)
       );
@@ -1305,10 +1497,16 @@ export function SheetMovementsAuditPanel({
   const openEdit = (m) => {
     setEditingRow({
       mode: "edit",
+      sheetFormat: m.sheetFormat || sheetFormat,
       rowNumber: m.rowNumber,
+      cellA1: m.cellA1 || null,
+      colIndex: m.colIndex,
+      colLetter: m.colLetter,
+      sectionName: m.sectionName || "",
       fecha: m.fecha,
       tipo: m.tipo,
       conceptoRaw: m.conceptoRaw,
+      conceptoKey: m.conceptoKey,
       montoArs: m.montoArs || "",
       montoUsd: m.montoUsd || "",
       estado: m.estado || "proyectado",
@@ -1432,9 +1630,13 @@ export function SheetMovementsAuditPanel({
               style={{ ...inputStyle, fontSize: 12, padding: "6px 8px" }}
             />
             <datalist id="gsheets-concepts-datalist">
-              {(editingRow.tipo === "ingreso" ? incomeCats : expenseCats).map((c) => (
-                <option key={c.key} value={c.label} />
-              ))}
+              {sheetFormat === "matriz" && conceptRows.length > 0
+                ? conceptRows
+                    .filter((c) => c.tipo === editingRow.tipo)
+                    .map((c, idx) => <option key={`${c.rowNumber}_${idx}`} value={c.conceptoRaw} />)
+                : (editingRow.tipo === "ingreso" ? incomeCats : expenseCats).map((c) => (
+                    <option key={c.key} value={c.label} />
+                  ))}
             </datalist>
           </div>
           <div>
@@ -1493,7 +1695,11 @@ export function SheetMovementsAuditPanel({
                 whiteSpace: "nowrap",
               }}
             >
-              {editingRow.mode === "edit" ? "Actualizar Fila" : "Agregar al Sheet"}
+              {editingRow.mode === "edit"
+                ? editingRow.cellA1
+                  ? `Actualizar ${editingRow.cellA1}`
+                  : "Actualizar Fila"
+                : "Escribir en Sheet"}
             </button>
             <button
               type="button"
@@ -1518,14 +1724,14 @@ export function SheetMovementsAuditPanel({
         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
           <thead>
             <tr style={{ background: "#F1F5F9", color: tokens.textMuted, textAlign: "left", position: "sticky", top: 0 }}>
-              <th style={{ padding: "8px 12px" }}>Fila</th>
+              <th style={{ padding: "8px 12px" }}>{sheetFormat === "matriz" ? "Celda" : "Fila"}</th>
               <th style={{ padding: "8px 12px" }}>Fecha</th>
               <th style={{ padding: "8px 12px" }}>Tipo</th>
               <th style={{ padding: "8px 12px" }}>Concepto (Sheet → App)</th>
               <th style={{ padding: "8px 12px", textAlign: "right" }}>ARS ($)</th>
               <th style={{ padding: "8px 12px", textAlign: "right" }}>USD (U$D)</th>
               <th style={{ padding: "8px 12px" }}>Estado</th>
-              <th style={{ padding: "8px 12px" }}>Nota</th>
+              <th style={{ padding: "8px 12px" }}>Bloque / Nota</th>
               <th style={{ padding: "8px 12px", textAlign: "center" }}>Acciones</th>
             </tr>
           </thead>
@@ -1540,7 +1746,7 @@ export function SheetMovementsAuditPanel({
               filtrados.map((m) => (
                 <tr key={m.id} style={{ borderTop: "1px solid #E2E8F0" }}>
                   <td style={{ padding: "7px 12px", fontFamily: tokens.fontMono, color: tokens.textFaint }}>
-                    #{m.rowNumber}
+                    {m.cellA1 || `#${m.rowNumber}`}
                   </td>
                   <td style={{ padding: "7px 12px", fontFamily: tokens.fontMono }}>{fmtDate(m.fecha)}</td>
                   <td
@@ -1579,13 +1785,13 @@ export function SheetMovementsAuditPanel({
                     </span>
                   </td>
                   <td style={{ padding: "7px 12px", color: tokens.textMuted, maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {m.nota || "—"}
+                    {m.sectionName || m.nota || "—"}
                   </td>
                   <td style={{ padding: "7px 12px", textAlign: "center", whiteSpace: "nowrap" }}>
                     <button
                       type="button"
                       onClick={() => openEdit(m)}
-                      title="Editar esta fila en Google Sheets"
+                      title={m.cellA1 ? `Editar celda ${m.cellA1} en Google Sheets` : "Editar esta fila en Google Sheets"}
                       style={{
                         background: "transparent",
                         border: "none",
@@ -1599,7 +1805,7 @@ export function SheetMovementsAuditPanel({
                     <button
                       type="button"
                       onClick={() => onDeleteRowFromSheet(m)}
-                      title="Eliminar esta fila en Google Sheets"
+                      title={m.cellA1 ? `Poner en $0 la celda ${m.cellA1} en Google Sheets` : "Eliminar esta fila en Google Sheets"}
                       style={{
                         background: "transparent",
                         border: "none",

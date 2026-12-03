@@ -39,9 +39,11 @@ import {
   fetchSpreadsheetMeta,
   fetchSheetRawRows,
   fetchSingleCellValue,
-  parseSheetMovements,
+  parseSheetAuto,
+  matchConceptKey,
   aggregateSheetMovementsToWeeks,
   computeSyncDiff,
+  updateMatrixCellInSheet,
   appendMovementRowToSheet,
   updateMovementRowInSheet,
   deleteMovementRowInSheet,
@@ -600,12 +602,19 @@ export default function App() {
     return DEFAULT_SHEET_CONFIG;
   });
   const [sheetMovements, setSheetMovements] = useState([]);
+  const [sheetMatrixMeta, setSheetMatrixMeta] = useState({
+    format: "tabular",
+    dateColumns: [],
+    conceptRows: [],
+    sections: [],
+  });
   const [sheetSyncStatus, setSheetSyncStatus] = useState({ syncing: false, message: "", error: false });
   const [showSheetAudit, setShowSheetAudit] = useState(false);
   const [sheetAuditAddOpen, setSheetAuditAddOpen] = useState(false);
   const [confirmDialog, setConfirmDialog] = useState(null);
   const [confirmDialogBusy, setConfirmDialogBusy] = useState(false);
   const autoSyncAttemptedRef = useRef(false);
+  const sheetCatsRef = useRef({ income: BASE_INCOME, expense: BASE_EXPENSE });
 
   const tcActual = useMemo(() => {
     if (tcList && tcList.length > 0) {
@@ -844,7 +853,7 @@ export default function App() {
     setSheetSyncStatus({ syncing: false, message: "Configuración de Google Sheets guardada.", error: false });
   }, []);
 
-  const applyAggregatedSheetToCashflow = useCallback(async (cfg, agg, saldoInicialVal) => {
+  const applyAggregatedSheetToCashflow = useCallback(async (cfg, agg, saldoInicialVal, detectedTC = null) => {
     const incomingWeeks = agg.semanasAgregadas || [];
     const incomingSet = new Set(incomingWeeks.map((w) => w.week_start));
     const idsToDelete = (weeks || [])
@@ -872,14 +881,26 @@ export default function App() {
       }
     }
 
+    if (detectedTC && Number(detectedTC) > 100 && incomingWeeks.length > 0) {
+      const fechaTCInicio = incomingWeeks[0].week_start;
+      await supabase.from("cashflow_settings").upsert({
+        id: "tc_" + fechaTCInicio,
+        fecha_corte: fechaTCInicio,
+        saldo_efectivo: Number(detectedTC),
+        saldo_banco: 0,
+        tipo_cambio: Number(detectedTC),
+      });
+    }
+
     if (saldoInicialVal !== null && saldoInicialVal !== undefined && !isNaN(saldoInicialVal) && incomingWeeks.length > 0) {
       const fechaArqueo = incomingWeeks[0].week_start;
+      const tcUsado = detectedTC && Number(detectedTC) > 100 ? Number(detectedTC) : (getTC(fechaArqueo) || 1550);
       await supabase.from("cashflow_settings").upsert({
         id: "arqueo_" + fechaArqueo,
         fecha_corte: fechaArqueo,
         saldo_efectivo: 0,
         saldo_banco: Number(saldoInicialVal) || 0,
-        tipo_cambio: getTC(fechaArqueo) || 1550,
+        tipo_cambio: tcUsado,
       });
     }
 
@@ -895,8 +916,14 @@ export default function App() {
     setSheetSyncStatus({ syncing: true, message: "Leyendo movimientos desde Google Sheets...", error: false });
     try {
       const rows = await fetchSheetRawRows(googleAccessToken, cfg.spreadsheetId, cfg.sheetName);
-      const parsed = parseSheetMovements(rows, cfg.mapping, cfg.headerRow, [], []);
+      const parsed = parseSheetAuto(rows, cfg, sheetCatsRef.current.income, sheetCatsRef.current.expense);
       setSheetMovements(parsed.movements);
+      setSheetMatrixMeta({
+        format: parsed.format || "tabular",
+        dateColumns: parsed.dateColumns || [],
+        conceptRows: parsed.conceptRows || [],
+        sections: parsed.sections || [],
+      });
 
       let saldoInicialVal = null;
       if (cfg.saldoInicialCell) {
@@ -910,18 +937,26 @@ export default function App() {
         } catch {
           saldoInicialVal = null;
         }
+      } else if (parsed.saldoInicialVal !== null && parsed.saldoInicialVal !== undefined) {
+        saldoInicialVal = parsed.saldoInicialVal;
       }
 
-      const agg = aggregateSheetMovementsToWeeks(parsed.movements);
+      const detectedTC = parsed.detectedTC ?? null;
+      const agg = aggregateSheetMovementsToWeeks(parsed.movements, parsed.dateColumns || []);
       const diff = computeSyncDiff(weeks, agg.semanasAgregadas, "reemplazar");
-      const hasChanges = diff.agregadas > 0 || diff.actualizadas > 0 || diff.eliminadas > 0 || saldoInicialVal !== null;
+      const hasChanges =
+        diff.agregadas > 0 ||
+        diff.actualizadas > 0 ||
+        diff.eliminadas > 0 ||
+        saldoInicialVal !== null ||
+        detectedTC !== null;
 
       if (isAuto && !hasChanges) {
         const updatedCfg = { ...cfg, lastSyncAt: new Date().toISOString() };
         await handleSaveSheetConfig(updatedCfg);
         setSheetSyncStatus({
           syncing: false,
-          message: `Sincronizado al día (${parsed.movements.length} filas en Sheet).`,
+          message: `Sincronizado al día (${parsed.movements.length} movimientos en Sheet).`,
           error: false,
         });
         return;
@@ -930,18 +965,31 @@ export default function App() {
       setSheetSyncStatus({ syncing: false, message: "", error: false });
       const items = [
         { label: "Planilla / Pestaña", value: `${cfg.spreadsheetTitle || cfg.spreadsheetId} · ${cfg.sheetName}` },
-        { label: "Filas individuales leídas", value: `${parsed.movements.length} movimientos (${agg.fechasUnicas} fechas)` },
+        {
+          label: "Estructura / Bloque",
+          value:
+            parsed.format === "matriz"
+              ? `Matriz Horizontal · ${cfg.sectionFilter === "ALL" ? "Consolidado" : (cfg.sectionFilter || "CASH LINK")}`
+              : "Tabla de Movimientos",
+        },
+        { label: "Datos leídos del Sheet", value: `${parsed.movements.length} movimientos (${agg.fechasUnicas} días)` },
         { label: "Cambios vs Cashflow local", value: `+${diff.agregadas} nuevas · ${diff.actualizadas} modificadas · ${diff.eliminadas} quitadas` },
         { label: "Total Ingresos (ARS / USD)", value: `$ ${fmt(agg.totalIngresosArs)} / U$D ${fmt(agg.totalIngresosUsd)}` },
         { label: "Total Egresos (ARS / USD)", value: `$ ${fmt(agg.totalEgresosArs)} / U$D ${fmt(agg.totalEgresosUsd)}` },
       ];
       if (saldoInicialVal !== null) {
-        items.push({ label: `Saldo Inicial (${cfg.saldoInicialCell})`, value: `$ ${fmt(saldoInicialVal)}` });
+        items.push({
+          label: cfg.saldoInicialCell ? `Saldo Inicial (${cfg.saldoInicialCell})` : "Saldo Inicial detectado",
+          value: `$ ${fmt(saldoInicialVal)}`,
+        });
+      }
+      if (detectedTC) {
+        items.push({ label: "Tipo de Cambio USD Sheet", value: `$ ${fmt(detectedTC)}` });
       }
 
       setConfirmDialog({
         title: isAuto ? "Novedades en tu Google Sheet" : "Confirmar sincronización desde Google Sheets",
-        description: "Se actualizarán las fechas del Cashflow local para reflejar exactamente los movimientos de tu hoja de Google Sheets.",
+        description: "Se actualizarán las fechas del Cashflow local para reflejar exactamente los valores de tu Google Sheet.",
         items,
         warning: diff.eliminadas > 0
           ? `Se quitarán ${diff.eliminadas} fechas locales que no figuran en el Google Sheet actual.`
@@ -949,10 +997,10 @@ export default function App() {
         confirmLabel: "Aplicar Cash desde Sheet",
         cancelLabel: "Omitir por ahora",
         onConfirmAction: async () => {
-          await applyAggregatedSheetToCashflow(cfg, agg, saldoInicialVal);
+          await applyAggregatedSheetToCashflow(cfg, agg, saldoInicialVal, detectedTC);
           setSheetSyncStatus({
             syncing: false,
-            message: `¡Cash sincronizado desde Google Sheets (${parsed.movements.length} movimientos)!`,
+            message: `¡Cash sincronizado desde Google Sheets (${parsed.movements.length} movimientos en ${agg.fechasUnicas} días)!`,
             error: false,
           });
         },
@@ -1301,6 +1349,42 @@ export default function App() {
     await fetchData();
   };
 
+  const resolveMatrixTarget = ({ fecha, tipo, key, conceptoRaw = "", sectionName = "" }) => {
+    const dc = (sheetMatrixMeta.dateColumns || []).find((d) => d.fecha === fecha);
+    if (!dc) {
+      return { ok: false, reason: `La fecha ${formatDate(fecha)} no tiene columna de día en la matriz actual del Sheet.` };
+    }
+    const targetKey =
+      key ||
+      matchConceptKey(conceptoRaw, tipo, sheetCatsRef.current.income, sheetCatsRef.current.expense);
+    const normRaw = String(conceptoRaw || "").trim().toLowerCase();
+    const candidates = (sheetMatrixMeta.conceptRows || []).filter((c) => {
+      if (c.tipo !== tipo) return false;
+      if (sectionName && c.sectionName !== sectionName) return false;
+      if (normRaw && c.conceptoRaw.trim().toLowerCase() === normRaw) return true;
+      return c.conceptoKey === targetKey;
+    });
+    const chosen =
+      candidates.find((c) => c.sectionName === sheetConfig?.sectionFilter) ||
+      candidates[0];
+    if (!chosen) {
+      return {
+        ok: false,
+        reason: `El concepto "${conceptoRaw || targetKey}" no se encontró en las filas de la matriz actual del Sheet.`,
+      };
+    }
+    return {
+      ok: true,
+      cellA1: `${dc.colLetter}${chosen.rowNumber}`,
+      rowNumber: chosen.rowNumber,
+      colIndex: dc.colIndex,
+      colLetter: dc.colLetter,
+      sectionName: chosen.sectionName,
+      conceptoRaw: chosen.conceptoRaw,
+      fecha,
+    };
+  };
+
   const guardarMovimiento = async ({ fecha, tipo, key, montoArs, montoUsd, estado, nota, fechasFuturas = [] }) => {
     const todasLasFechas = [fecha, ...(fechasFuturas || [])];
     const field = tipo === "ingreso" ? "income" : "expense";
@@ -1336,44 +1420,87 @@ export default function App() {
     await fetchData();
 
     if (googleAccessToken && sheetConfig?.spreadsheetId && sheetConfig?.sheetName) {
-      const cats = tipo === "ingreso" ? incomeCats : expenseCats;
+      const cats = tipo === "ingreso" ? sheetCatsRef.current.income : sheetCatsRef.current.expense;
       const conceptoLabel = cats.find((c) => c.key === key)?.label || key.replace(/^custom_/, "");
-      setConfirmDialog({
-        title: "Sincronizar movimiento con Google Sheets",
-        description: `Guardaste este movimiento en el sistema. ¿Deseas escribirlo también en tu hoja "${sheetConfig.spreadsheetTitle || "Google Sheets"}" (${sheetConfig.sheetName})?`,
-        items: [
-          { label: "Fechas a agregar en Sheet", value: todasLasFechas.map(formatDate).join(", ") },
-          { label: "Tipo / Concepto", value: `${tipo === "ingreso" ? "Ingreso" : "Egreso"} · ${conceptoLabel}` },
-          { label: "Importe ARS / USD", value: `$ ${fmt(montoArs)} · U$D ${fmt(montoUsd)}` },
-          { label: "Estado", value: estado === "real" || estado === "ejecutado" ? "Ejecutado" : "Proyectado" },
-        ],
-        confirmLabel: "Escribir en Google Sheets",
-        cancelLabel: "Solo guardar en la app",
-        onConfirmAction: async () => {
-          for (const f of todasLasFechas) {
-            await appendMovementRowToSheet(
-              googleAccessToken,
-              sheetConfig.spreadsheetId,
-              sheetConfig.sheetName,
-              sheetConfig.mapping,
-              {
-                fecha: f,
-                tipo,
-                conceptoRaw: conceptoLabel,
-                conceptoKey: key,
-                montoArs: Number(montoArs) || 0,
-                montoUsd: Number(montoUsd) || 0,
-                estado: f === fecha ? estado : "proyectado",
-                nota,
+      const isMatrix = sheetMatrixMeta.format === "matriz";
+
+      if (isMatrix) {
+        const resolvedTargets = todasLasFechas
+          .map((f) => resolveMatrixTarget({ fecha: f, tipo, key, conceptoRaw: conceptoLabel }))
+          .filter((r) => r.ok);
+
+        if (resolvedTargets.length > 0) {
+          setConfirmDialog({
+            title: "Actualizar celda en Matriz Google Sheets",
+            description: `Guardaste este movimiento en el sistema. ¿Deseas escribir el monto en la(s) celda(s) de "${sheetConfig.sheetName}"?`,
+            items: [
+              { label: "Celdas en Sheet", value: resolvedTargets.map((t) => `${t.cellA1} (${formatDate(t.fecha)})`).join(", ") },
+              { label: "Bloque / Concepto", value: `${resolvedTargets[0].sectionName} · ${resolvedTargets[0].conceptoRaw}` },
+              { label: "Nuevo Valor ARS", value: `$ ${fmt(montoArs)}` },
+            ],
+            confirmLabel: "Escribir en Google Sheets",
+            cancelLabel: "Solo guardar en la app",
+            onConfirmAction: async () => {
+              for (const t of resolvedTargets) {
+                await updateMatrixCellInSheet(
+                  googleAccessToken,
+                  sheetConfig.spreadsheetId,
+                  sheetConfig.sheetName,
+                  t.cellA1,
+                  Number(montoArs) || 0
+                );
               }
-            );
-          }
-          const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
-          const parsed = parseSheetMovements(rows, sheetConfig.mapping, sheetConfig.headerRow, incomeCats, expenseCats);
-          setSheetMovements(parsed.movements);
-          await handleSaveSheetConfig({ ...sheetConfig, lastSyncAt: new Date().toISOString() });
-        },
-      });
+              const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+              const parsed = parseSheetAuto(rows, sheetConfig, sheetCatsRef.current.income, sheetCatsRef.current.expense);
+              setSheetMovements(parsed.movements);
+              setSheetMatrixMeta({
+                format: parsed.format || "matriz",
+                dateColumns: parsed.dateColumns || [],
+                conceptRows: parsed.conceptRows || [],
+                sections: parsed.sections || [],
+              });
+              await handleSaveSheetConfig({ ...sheetConfig, lastSyncAt: new Date().toISOString() });
+            },
+          });
+        }
+      } else {
+        setConfirmDialog({
+          title: "Sincronizar movimiento con Google Sheets",
+          description: `Guardaste este movimiento en el sistema. ¿Deseas escribirlo también en tu hoja "${sheetConfig.spreadsheetTitle || "Google Sheets"}" (${sheetConfig.sheetName})?`,
+          items: [
+            { label: "Fechas a agregar en Sheet", value: todasLasFechas.map(formatDate).join(", ") },
+            { label: "Tipo / Concepto", value: `${tipo === "ingreso" ? "Ingreso" : "Egreso"} · ${conceptoLabel}` },
+            { label: "Importe ARS / USD", value: `$ ${fmt(montoArs)} · U$D ${fmt(montoUsd)}` },
+            { label: "Estado", value: estado === "real" || estado === "ejecutado" ? "Ejecutado" : "Proyectado" },
+          ],
+          confirmLabel: "Escribir en Google Sheets",
+          cancelLabel: "Solo guardar en la app",
+          onConfirmAction: async () => {
+            for (const f of todasLasFechas) {
+              await appendMovementRowToSheet(
+                googleAccessToken,
+                sheetConfig.spreadsheetId,
+                sheetConfig.sheetName,
+                sheetConfig.mapping,
+                {
+                  fecha: f,
+                  tipo,
+                  conceptoRaw: conceptoLabel,
+                  conceptoKey: key,
+                  montoArs: Number(montoArs) || 0,
+                  montoUsd: Number(montoUsd) || 0,
+                  estado: f === fecha ? estado : "proyectado",
+                  nota,
+                }
+              );
+            }
+            const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+            const parsed = parseSheetAuto(rows, sheetConfig, sheetCatsRef.current.income, sheetCatsRef.current.expense);
+            setSheetMovements(parsed.movements);
+            await handleSaveSheetConfig({ ...sheetConfig, lastSyncAt: new Date().toISOString() });
+          },
+        });
+      }
     }
     return true;
   };
@@ -1460,32 +1587,73 @@ export default function App() {
         (m) => m.fecha === fecha && m.tipo === tipo && m.conceptoKey === key
       );
       if (matchingRows.length > 0) {
-        setConfirmDialog({
-          variant: "danger",
-          title: "Eliminar fila coincidente en Google Sheets",
-          description: `Se eliminó el movimiento en el sistema local. Se encontraron ${matchingRows.length} fila(s) coincidente(s) en tu Google Sheet:`,
-          items: matchingRows.map((m) => ({
-            label: `Fila #${m.rowNumber} · ${formatDate(m.fecha)}`,
-            value: `${m.conceptoRaw}: $ ${fmt(m.montoArs)}${m.montoUsd ? ` / U$D ${fmt(m.montoUsd)}` : ""}`,
-          })),
-          warning: "Si confirmas, estas filas se eliminarán permanentemente de tu Google Sheet.",
-          confirmLabel: "Eliminar también del Sheet",
-          cancelLabel: "Mantener en el Sheet",
-          onConfirmAction: async () => {
-            let tabId = sheetConfig.sheetId;
-            if (tabId === null || tabId === undefined) {
-              const meta = await fetchSpreadsheetMeta(googleAccessToken, sheetConfig.spreadsheetId);
-              tabId = meta.sheets.find((s) => s.title === sheetConfig.sheetName)?.sheetId;
-            }
-            const descRows = [...matchingRows].sort((a, b) => b.rowNumber - a.rowNumber);
-            for (const row of descRows) {
-              await deleteMovementRowInSheet(googleAccessToken, sheetConfig.spreadsheetId, tabId, row.rowNumber);
-            }
-            const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
-            const parsed = parseSheetMovements(rows, sheetConfig.mapping, sheetConfig.headerRow, incomeCats, expenseCats);
-            setSheetMovements(parsed.movements);
-          },
-        });
+        const isMatrix =
+          sheetMatrixMeta.format === "matriz" ||
+          matchingRows.some((m) => m.sheetFormat === "matriz" && m.cellA1);
+
+        if (isMatrix) {
+          setConfirmDialog({
+            variant: "danger",
+            title: "Poner en $0 la celda en Google Sheets",
+            description: `Se quitó el movimiento del Cashflow local. ¿Deseas poner en $0 la(s) celda(s) correspondiente(s) en tu matriz de Google Sheets?`,
+            items: matchingRows.map((m) => ({
+              label: `Celda ${m.cellA1 || `#${m.rowNumber}`} (${m.sectionName || "Matriz"}) · ${formatDate(m.fecha)}`,
+              value: `${m.conceptoRaw}: $ ${fmt(m.montoArs)} → $ 0`,
+            })),
+            warning: "Solo se pondrá en $0 esa celda diaria sin borrar la fila de los 90 días ni alterar fórmulas.",
+            confirmLabel: "Poner en $0 en Sheet",
+            cancelLabel: "Mantener en el Sheet",
+            onConfirmAction: async () => {
+              for (const cellRow of matchingRows) {
+                if (cellRow.cellA1) {
+                  await updateMatrixCellInSheet(
+                    googleAccessToken,
+                    sheetConfig.spreadsheetId,
+                    sheetConfig.sheetName,
+                    cellRow.cellA1,
+                    0
+                  );
+                }
+              }
+              const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+              const parsed = parseSheetAuto(rows, sheetConfig, sheetCatsRef.current.income, sheetCatsRef.current.expense);
+              setSheetMovements(parsed.movements);
+              setSheetMatrixMeta({
+                format: parsed.format || "matriz",
+                dateColumns: parsed.dateColumns || [],
+                conceptRows: parsed.conceptRows || [],
+                sections: parsed.sections || [],
+              });
+            },
+          });
+        } else {
+          setConfirmDialog({
+            variant: "danger",
+            title: "Eliminar fila coincidente en Google Sheets",
+            description: `Se eliminó el movimiento en el sistema local. Se encontraron ${matchingRows.length} fila(s) coincidente(s) en tu Google Sheet:`,
+            items: matchingRows.map((m) => ({
+              label: `Fila #${m.rowNumber} · ${formatDate(m.fecha)}`,
+              value: `${m.conceptoRaw}: $ ${fmt(m.montoArs)}${m.montoUsd ? ` / U$D ${fmt(m.montoUsd)}` : ""}`,
+            })),
+            warning: "Si confirmas, estas filas se eliminarán permanentemente de tu Google Sheet.",
+            confirmLabel: "Eliminar también del Sheet",
+            cancelLabel: "Mantener en el Sheet",
+            onConfirmAction: async () => {
+              let tabId = sheetConfig.sheetId;
+              if (tabId === null || tabId === undefined) {
+                const meta = await fetchSpreadsheetMeta(googleAccessToken, sheetConfig.spreadsheetId);
+                tabId = meta.sheets.find((s) => s.title === sheetConfig.sheetName)?.sheetId;
+              }
+              const descRows = [...matchingRows].sort((a, b) => b.rowNumber - a.rowNumber);
+              for (const row of descRows) {
+                await deleteMovementRowInSheet(googleAccessToken, sheetConfig.spreadsheetId, tabId, row.rowNumber);
+              }
+              const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+              const parsed = parseSheetAuto(rows, sheetConfig, sheetCatsRef.current.income, sheetCatsRef.current.expense);
+              setSheetMovements(parsed.movements);
+            },
+          });
+        }
       }
     }
   };
@@ -1550,9 +1718,89 @@ export default function App() {
   const incomeCats = useMemo(() => discoverCategories(weeks, BASE_INCOME, "income"), [weeks]);
   const expenseCats = useMemo(() => discoverCategories(weeks, BASE_EXPENSE, "expense"), [weeks]);
 
+  useEffect(() => {
+    sheetCatsRef.current = { income: incomeCats, expense: expenseCats };
+  }, [incomeCats, expenseCats]);
+
   const handleRequestSaveAuditRowToSheet = (rowData) => {
     if (!googleAccessToken || !sheetConfig?.spreadsheetId || !sheetConfig?.sheetName) return;
-    const isEdit = rowData.mode === "edit" && rowData.rowNumber;
+    const isMatrix = rowData.sheetFormat === "matriz" || sheetMatrixMeta.format === "matriz";
+    const isEdit = rowData.mode === "edit" && (rowData.cellA1 || rowData.rowNumber);
+
+    if (isMatrix) {
+      let targetCellA1 = rowData.cellA1;
+      let targetSection = rowData.sectionName || sheetConfig.sectionFilter || "";
+      let targetConceptoRaw = rowData.conceptoRaw;
+
+      if (!targetCellA1) {
+        const res = resolveMatrixTarget({
+          fecha: rowData.fecha,
+          tipo: rowData.tipo,
+          key: rowData.conceptoKey,
+          conceptoRaw: rowData.conceptoRaw,
+          sectionName: rowData.sectionName,
+        });
+        if (!res.ok) {
+          setConfirmDialog({
+            title: "Celda fuera de la matriz actual",
+            description: res.reason,
+            items: [
+              { label: "Fecha solicitada", value: formatDate(rowData.fecha) },
+              { label: "Concepto solicitado", value: rowData.conceptoRaw || "—" },
+            ],
+            warning: "En hojas de Matriz Horizontal solo se pueden editar fechas y conceptos existentes dentro de los 90 días para proteger las fórmulas del Sheet.",
+            confirmLabel: "Entendido",
+            cancelLabel: "Cerrar",
+            onConfirmAction: async () => {},
+          });
+          return;
+        }
+        targetCellA1 = res.cellA1;
+        targetSection = res.sectionName;
+        targetConceptoRaw = res.conceptoRaw;
+      }
+
+      setConfirmDialog({
+        title: `Actualizar celda ${targetCellA1} en Google Sheets`,
+        description: `Se actualizará la celda ${targetCellA1} de "${sheetConfig.sheetName}" y se recalculará el Cashflow.`,
+        items: [
+          { label: "Celda / Bloque", value: `${targetCellA1} · ${targetSection}` },
+          { label: "Fecha", value: formatDate(rowData.fecha) },
+          { label: "Tipo / Concepto", value: `${rowData.tipo === "ingreso" ? "Ingreso" : "Egreso"} · ${targetConceptoRaw}` },
+          { label: "Nuevo Monto ARS", value: `$ ${fmt(rowData.montoArs)}` },
+        ],
+        confirmLabel: `Actualizar ${targetCellA1}`,
+        cancelLabel: "Cancelar",
+        onConfirmAction: async () => {
+          await updateMatrixCellInSheet(
+            googleAccessToken,
+            sheetConfig.spreadsheetId,
+            sheetConfig.sheetName,
+            targetCellA1,
+            Number(rowData.montoArs) || 0
+          );
+          const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+          const parsed = parseSheetAuto(rows, sheetConfig, incomeCats, expenseCats);
+          setSheetMovements(parsed.movements);
+          setSheetMatrixMeta({
+            format: parsed.format || "matriz",
+            dateColumns: parsed.dateColumns || [],
+            conceptRows: parsed.conceptRows || [],
+            sections: parsed.sections || [],
+          });
+          const agg = aggregateSheetMovementsToWeeks(parsed.movements, parsed.dateColumns || []);
+          let saldoVal = parsed.saldoInicialVal ?? null;
+          if (sheetConfig.saldoInicialCell) {
+            try {
+              saldoVal = await fetchSingleCellValue(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName, sheetConfig.saldoInicialCell);
+            } catch {}
+          }
+          await applyAggregatedSheetToCashflow(sheetConfig, agg, saldoVal, parsed.detectedTC ?? null);
+        },
+      });
+      return;
+    }
+
     setConfirmDialog({
       title: isEdit ? `Actualizar Fila #${rowData.rowNumber} en Google Sheets` : "Agregar nueva fila a Google Sheets",
       description: isEdit
@@ -1586,22 +1834,68 @@ export default function App() {
           );
         }
         const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
-        const parsed = parseSheetMovements(rows, sheetConfig.mapping, sheetConfig.headerRow, incomeCats, expenseCats);
+        const parsed = parseSheetAuto(rows, sheetConfig, incomeCats, expenseCats);
         setSheetMovements(parsed.movements);
-        const agg = aggregateSheetMovementsToWeeks(parsed.movements);
-        let saldoVal = null;
+        const agg = aggregateSheetMovementsToWeeks(parsed.movements, parsed.dateColumns || []);
+        let saldoVal = parsed.saldoInicialVal ?? null;
         if (sheetConfig.saldoInicialCell) {
           try {
             saldoVal = await fetchSingleCellValue(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName, sheetConfig.saldoInicialCell);
           } catch {}
         }
-        await applyAggregatedSheetToCashflow(sheetConfig, agg, saldoVal);
+        await applyAggregatedSheetToCashflow(sheetConfig, agg, saldoVal, parsed.detectedTC ?? null);
       },
     });
   };
 
   const handleRequestDeleteAuditRowFromSheet = (m) => {
     if (!googleAccessToken || !sheetConfig?.spreadsheetId || !sheetConfig?.sheetName) return;
+    const isMatrix = m.sheetFormat === "matriz" || sheetMatrixMeta.format === "matriz";
+
+    if (isMatrix && m.cellA1) {
+      setConfirmDialog({
+        variant: "danger",
+        title: `Poner en $0 la celda ${m.cellA1} en Google Sheets`,
+        description: `Se pondrá en $0 la celda ${m.cellA1} (${m.sectionName || "Matriz"}) de "${sheetConfig.sheetName}" y se recalculará el Cashflow.`,
+        items: [
+          { label: "Celda en Sheet", value: `${m.cellA1} · ${m.sectionName || "Matriz"}` },
+          { label: "Fecha", value: formatDate(m.fecha) },
+          { label: "Tipo / Concepto", value: `${m.tipo === "ingreso" ? "Ingreso" : "Egreso"} · ${m.conceptoRaw}` },
+          { label: "Monto actual → Nuevo", value: `$ ${fmt(m.montoArs)} → $ 0` },
+        ],
+        warning: "En modo Matriz Horizontal no se elimina la fila completa para conservar las fechas y fórmulas restantes.",
+        confirmLabel: `Poner ${m.cellA1} en $0`,
+        cancelLabel: "Cancelar",
+        onConfirmAction: async () => {
+          await updateMatrixCellInSheet(
+            googleAccessToken,
+            sheetConfig.spreadsheetId,
+            sheetConfig.sheetName,
+            m.cellA1,
+            0
+          );
+          const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
+          const parsed = parseSheetAuto(rows, sheetConfig, incomeCats, expenseCats);
+          setSheetMovements(parsed.movements);
+          setSheetMatrixMeta({
+            format: parsed.format || "matriz",
+            dateColumns: parsed.dateColumns || [],
+            conceptRows: parsed.conceptRows || [],
+            sections: parsed.sections || [],
+          });
+          const agg = aggregateSheetMovementsToWeeks(parsed.movements, parsed.dateColumns || []);
+          let saldoVal = parsed.saldoInicialVal ?? null;
+          if (sheetConfig.saldoInicialCell) {
+            try {
+              saldoVal = await fetchSingleCellValue(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName, sheetConfig.saldoInicialCell);
+            } catch {}
+          }
+          await applyAggregatedSheetToCashflow(sheetConfig, agg, saldoVal, parsed.detectedTC ?? null);
+        },
+      });
+      return;
+    }
+
     setConfirmDialog({
       variant: "danger",
       title: `Eliminar Fila #${m.rowNumber} en Google Sheets`,
@@ -1623,16 +1917,16 @@ export default function App() {
         }
         await deleteMovementRowInSheet(googleAccessToken, sheetConfig.spreadsheetId, tabId, m.rowNumber);
         const rows = await fetchSheetRawRows(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName);
-        const parsed = parseSheetMovements(rows, sheetConfig.mapping, sheetConfig.headerRow, incomeCats, expenseCats);
+        const parsed = parseSheetAuto(rows, sheetConfig, incomeCats, expenseCats);
         setSheetMovements(parsed.movements);
-        const agg = aggregateSheetMovementsToWeeks(parsed.movements);
-        let saldoVal = null;
+        const agg = aggregateSheetMovementsToWeeks(parsed.movements, parsed.dateColumns || []);
+        let saldoVal = parsed.saldoInicialVal ?? null;
         if (sheetConfig.saldoInicialCell) {
           try {
             saldoVal = await fetchSingleCellValue(googleAccessToken, sheetConfig.spreadsheetId, sheetConfig.sheetName, sheetConfig.saldoInicialCell);
           } catch {}
         }
-        await applyAggregatedSheetToCashflow({ ...sheetConfig, sheetId: tabId }, agg, saldoVal);
+        await applyAggregatedSheetToCashflow({ ...sheetConfig, sheetId: tabId }, agg, saldoVal, parsed.detectedTC ?? null);
       },
     });
   };
@@ -2229,6 +2523,8 @@ export default function App() {
             {showSheetAudit && googleAccessToken && sheetConfig?.spreadsheetId && (
               <SheetMovementsAuditPanel
                 movements={sheetMovements}
+                sheetFormat={sheetMatrixMeta.format}
+                conceptRows={sheetMatrixMeta.conceptRows}
                 incomeCats={incomeCats}
                 expenseCats={expenseCats}
                 onSaveRowToSheet={handleRequestSaveAuditRowToSheet}

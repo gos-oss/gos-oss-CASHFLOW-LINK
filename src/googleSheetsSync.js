@@ -9,6 +9,10 @@ export const DEFAULT_SHEET_CONFIG = {
   spreadsheetTitle: "",
   sheetName: "",
   sheetId: null,
+  sheetFormat: "auto", // "auto" | "matriz" | "tabular"
+  dateRow: 1,
+  conceptCol: 0,
+  sectionFilter: "CASH LINK", // "ALL" | section name
   headerRow: 1,
   saldoInicialCell: "",
   autoSyncOnLoad: true,
@@ -137,7 +141,7 @@ export async function fetchSpreadsheetMeta(accessToken, spreadsheetId) {
   };
 }
 
-export async function fetchSheetRawRows(accessToken, spreadsheetId, sheetName, maxCols = "Z", maxRows = 4000) {
+export async function fetchSheetRawRows(accessToken, spreadsheetId, sheetName, maxCols = "ZZ", maxRows = 4000) {
   const range = `${quoteSheetName(sheetName)}!A1:${maxCols}${maxRows}`;
   const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
     range
@@ -183,7 +187,7 @@ export function parseSheetDate(rawVal) {
   const s = String(rawVal).trim();
   if (!s) return null;
 
-  const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+  const isoMatch = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
   if (isoMatch) {
     const y = Number(isoMatch[1]);
     const m = Number(isoMatch[2]);
@@ -230,6 +234,67 @@ function normalizeHeader(h) {
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
     .trim();
+}
+
+function normalizeCompact(h) {
+  return normalizeHeader(h).replace(/[^a-z0-9]/g, "");
+}
+
+// ============================================================================
+// DETECCIÓN AUTOMÁTICA DE ESTRUCTURA (MATRIZ HORIZONTAL VS TABLA DE MOVIMIENTOS)
+// ============================================================================
+export function detectSheetStructure(rows = []) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { format: "tabular", dateRow: 1, conceptCol: 0, headerRow: 1, dateCount: 0 };
+  }
+
+  let bestDateRow = -1;
+  let bestDates = [];
+
+  for (let r = 0; r < Math.min(rows.length, 25); r++) {
+    const row = rows[r] || [];
+    const datesInRow = [];
+    for (let c = 0; c < row.length; c++) {
+      const f = parseSheetDate(row[c]);
+      if (f) {
+        datesInRow.push({ colIndex: c, colLetter: columnIndexToLetter(c), fecha: f });
+      }
+    }
+    if (datesInRow.length > bestDates.length && datesInRow.length >= 2) {
+      bestDateRow = r + 1; // 1-based
+      bestDates = datesInRow;
+    }
+  }
+
+  if (bestDateRow !== -1 && bestDates.length >= 2) {
+    return {
+      format: "matriz",
+      dateRow: bestDateRow,
+      conceptCol: 0,
+      headerRow: bestDateRow,
+      dateCount: bestDates.length,
+    };
+  }
+
+  // Si no es matriz horizontal, buscar fila de cabecera tabular con más columnas de texto
+  let bestHeaderRow = 1;
+  let bestCols = 0;
+  for (let r = 0; r < Math.min(rows.length, 20); r++) {
+    const row = rows[r] || [];
+    const nonEmpty = row.filter((v) => v !== null && v !== undefined && String(v).trim() !== "").length;
+    if (nonEmpty > bestCols) {
+      bestCols = nonEmpty;
+      bestHeaderRow = r + 1;
+    }
+  }
+
+  return {
+    format: "tabular",
+    dateRow: 1,
+    conceptCol: 0,
+    headerRow: bestHeaderRow,
+    dateCount: 0,
+  };
 }
 
 export function detectColumnMapping(headers = []) {
@@ -393,6 +458,254 @@ export function hasValidAmountMapping(mapping = {}) {
   );
 }
 
+// ============================================================================
+// PARSER MATRICIAL HORIZONTAL (FECHAS EN COLUMNAS, CONCEPTOS EN FILAS, MULTI-BLOQUE)
+// ============================================================================
+export function parseMatrixSheetMovements(
+  rows,
+  options = {},
+  extraIncomeCats = [],
+  extraExpenseCats = []
+) {
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return {
+      format: "matriz",
+      dateColumns: [],
+      sections: [],
+      conceptRows: [],
+      movements: [],
+      skipped: [],
+      saldoInicialVal: null,
+      detectedTC: null,
+      fechaCorte: null,
+    };
+  }
+
+  const autoStruct = detectSheetStructure(rows);
+  const dateRowIdx = Math.max(0, Number(options.dateRow || autoStruct.dateRow || 1) - 1);
+  const conceptColIdx = Math.max(0, Number(options.conceptCol || 0));
+  const sectionFilter = options.sectionFilter || "ALL";
+
+  const todayIso = (() => {
+    try {
+      return new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/Argentina/Buenos_Aires",
+      }).format(new Date());
+    } catch {
+      return new Date().toISOString().slice(0, 10);
+    }
+  })();
+
+  // Extraer metadata superior: Tipo de Cambio y Fecha de Corte
+  let detectedTC = null;
+  let fechaCorte = null;
+  for (let r = 0; r < Math.min(dateRowIdx, 10); r++) {
+    const row = rows[r] || [];
+    for (let c = 0; c < row.length; c++) {
+      const cellTxt = normalizeHeader(row[c]);
+      if (cellTxt.includes("tipo de cambio") || cellTxt === "tc") {
+        const nextNum = parsearNumeroExcel(row[c + 1]);
+        if (nextNum > 100 && nextNum < 100000) detectedTC = nextNum;
+      }
+      if (cellTxt.includes("fecha de corte")) {
+        const fc = parseSheetDate(row[c + 1]);
+        if (fc) fechaCorte = fc;
+      }
+    }
+  }
+
+  // Extraer columnas con fechas válidas de la fila dateRowIdx (ignora columnas "Total Mes" / "TOTAL 90D" / "Fecha Corte")
+  const headerDateRow = rows[dateRowIdx] || [];
+  const dateColumns = [];
+  for (let c = conceptColIdx + 1; c < headerDateRow.length; c++) {
+    const fecha = parseSheetDate(headerDateRow[c]);
+    if (fecha) {
+      dateColumns.push({
+        colIndex: c,
+        colLetter: columnIndexToLetter(c),
+        fecha,
+      });
+    }
+  }
+
+  if (dateColumns.length === 0) {
+    return {
+      format: "matriz",
+      dateColumns: [],
+      sections: [],
+      conceptRows: [],
+      movements: [],
+      skipped: [{ rowNumber: dateRowIdx + 1, reason: "No se encontraron columnas con fechas en la fila indicada." }],
+      saldoInicialVal: null,
+      detectedTC,
+      fechaCorte,
+    };
+  }
+
+  const firstDateColIdx = dateColumns[0].colIndex;
+  const sectionsMap = new Map();
+  const conceptRows = [];
+  const movements = [];
+
+  let currentSection = "PRINCIPAL";
+  let currentTipo = "ingreso";
+  let inConsolidado = false;
+
+  const ensureSection = (secName) => {
+    if (!sectionsMap.has(secName)) {
+      sectionsMap.set(secName, {
+        name: secName,
+        saldoInicial: null,
+        conceptCount: 0,
+      });
+    }
+    return sectionsMap.get(secName);
+  };
+
+  for (let r = dateRowIdx + 1; r < rows.length; r++) {
+    const row = rows[r] || [];
+    const rowNumber = r + 1;
+    const rawLabel = String(row[conceptColIdx] ?? "").trim();
+    if (!rawLabel) continue;
+
+    const compact = normalizeCompact(rawLabel);
+    const norm = normalizeHeader(rawLabel);
+
+    // Ignorar fila de cabecera "CONCEPTO" si está debajo de la fila de fechas
+    if (compact === "concepto" || compact === "fechas") continue;
+
+    // Detectar bloque CONSOLIDADO al pie para NO duplicar sumas de secciones anteriores
+    if (norm.startsWith("consolidado")) {
+      inConsolidado = true;
+      continue;
+    }
+    if (inConsolidado) continue;
+
+    // Detectar cambio de bloque/empresa (ej: "CASH LINK", "CASH SOCIOS", "CASH AZLEPI", etc.)
+    const hasNumericValues = dateColumns.some((dc) => {
+      const val = row[dc.colIndex];
+      return val !== null && val !== undefined && String(val).trim() !== "";
+    });
+    const isSubheaderEgreso = compact === "egresos" || compact === "egreso";
+    const isSubheaderIngreso = compact === "ingresos" || compact === "ingreso";
+
+    if (
+      !hasNumericValues &&
+      !isSubheaderEgreso &&
+      !isSubheaderIngreso &&
+      (norm.startsWith("cash ") || /^[A-Z0-9\s.#+-]{3,35}$/.test(rawLabel))
+    ) {
+      currentSection = rawLabel.trim();
+      currentTipo = "ingreso";
+      ensureSection(currentSection);
+      continue;
+    }
+
+    if (isSubheaderIngreso) {
+      currentTipo = "ingreso";
+      continue;
+    }
+    if (isSubheaderEgreso) {
+      currentTipo = "egreso";
+      continue;
+    }
+
+    // Filas calculadas / subtotales a omitir
+    if (compact.includes("totalingreso")) {
+      currentTipo = "egreso";
+      continue;
+    }
+    if (
+      compact.includes("totalegreso") ||
+      compact.includes("posiciondiaria") ||
+      compact.includes("posiciondeldia") ||
+      compact.includes("saldoacumulado") ||
+      compact === "total"
+    ) {
+      continue;
+    }
+
+    // Saldo Inicial del bloque
+    if (compact.includes("saldoinicial")) {
+      const secObj = ensureSection(currentSection);
+      const firstDaySaldo = parsearNumeroExcel(row[firstDateColIdx]);
+      const cutoffColSaldo = firstDateColIdx > 1 ? parsearNumeroExcel(row[1]) : 0;
+      secObj.saldoInicial = firstDaySaldo !== 0 ? firstDaySaldo : cutoffColSaldo;
+      continue;
+    }
+
+    const secObj = ensureSection(currentSection);
+    secObj.conceptCount++;
+
+    const filterMatches =
+      sectionFilter === "ALL" ||
+      normalizeCompact(sectionFilter) === normalizeCompact(currentSection);
+
+    if (!filterMatches) continue;
+
+    const conceptoKey = matchConceptKey(rawLabel, currentTipo, extraIncomeCats, extraExpenseCats);
+    conceptRows.push({
+      rowNumber,
+      sectionName: currentSection,
+      tipo: currentTipo,
+      conceptoRaw: rawLabel,
+      conceptoKey,
+    });
+
+    for (const dc of dateColumns) {
+      const rawCell = row[dc.colIndex];
+      if (rawCell === null || rawCell === undefined || rawCell === "") continue;
+      const num = parsearNumeroExcel(rawCell);
+      if (isNaN(num) || num === 0) continue;
+
+      const estado = dc.fecha <= todayIso ? "real" : "proyectado";
+      movements.push({
+        id: `gs_cell_${rowNumber}_${dc.colIndex}`,
+        sheetFormat: "matriz",
+        rowNumber,
+        colIndex: dc.colIndex,
+        colLetter: dc.colLetter,
+        cellA1: `${dc.colLetter}${rowNumber}`,
+        sectionName: currentSection,
+        fecha: dc.fecha,
+        tipo: currentTipo,
+        conceptoRaw: rawLabel,
+        conceptoKey,
+        montoArs: Math.abs(num),
+        montoUsd: 0,
+        estado,
+        nota: currentSection !== "PRINCIPAL" ? currentSection : "",
+      });
+    }
+  }
+
+  const sections = Array.from(sectionsMap.values()).filter((s) => s.conceptCount > 0 || s.saldoInicial !== null);
+
+  // Calcular Saldo Inicial del filtro activo
+  let saldoInicialVal = null;
+  const matchingSections = sections.filter(
+    (s) => sectionFilter === "ALL" || normalizeCompact(s.name) === normalizeCompact(sectionFilter)
+  );
+  if (matchingSections.some((s) => s.saldoInicial !== null)) {
+    saldoInicialVal = matchingSections.reduce((acc, s) => acc + Number(s.saldoInicial || 0), 0);
+  }
+
+  return {
+    format: "matriz",
+    dateColumns,
+    sections,
+    conceptRows,
+    movements,
+    skipped: [],
+    saldoInicialVal,
+    detectedTC,
+    fechaCorte,
+  };
+}
+
+// ============================================================================
+// PARSER TABULAR (1 FILA = 1 MOVIMIENTO)
+// ============================================================================
 export function parseSheetMovements(
   rows,
   mapping,
@@ -401,7 +714,7 @@ export function parseSheetMovements(
   extraExpenseCats = []
 ) {
   if (!Array.isArray(rows) || rows.length === 0) {
-    return { headers: [], movements: [], skipped: [] };
+    return { format: "tabular", headers: [], movements: [], skipped: [] };
   }
 
   const hdrIdx = Math.max(0, Number(headerRow || 1) - 1);
@@ -481,6 +794,7 @@ export function parseSheetMovements(
 
     movements.push({
       id: `gs_row_${rowNumber}`,
+      sheetFormat: "tabular",
       rowNumber,
       fecha,
       tipo,
@@ -493,15 +807,59 @@ export function parseSheetMovements(
     });
   }
 
-  return { headers, movements, skipped };
+  return { format: "tabular", headers, movements, skipped };
 }
 
-export function aggregateSheetMovementsToWeeks(movements = []) {
+// ============================================================================
+// PARSER UNIFICADO SEGÚN CONFIGURACIÓN O AUTO-DETECCIÓN
+// ============================================================================
+export function parseSheetAuto(rows, config = {}, extraIncomeCats = [], extraExpenseCats = []) {
+  const auto = detectSheetStructure(rows);
+  const chosenFormat =
+    config.sheetFormat && config.sheetFormat !== "auto" ? config.sheetFormat : auto.format;
+
+  if (chosenFormat === "matriz") {
+    return parseMatrixSheetMovements(
+      rows,
+      {
+        dateRow: config.dateRow || auto.dateRow,
+        conceptCol: config.conceptCol ?? 0,
+        sectionFilter: config.sectionFilter || "ALL",
+      },
+      extraIncomeCats,
+      extraExpenseCats
+    );
+  }
+
+  return parseSheetMovements(
+    rows,
+    config.mapping || DEFAULT_SHEET_CONFIG.mapping,
+    config.headerRow || auto.headerRow,
+    extraIncomeCats,
+    extraExpenseCats
+  );
+}
+
+export function aggregateSheetMovementsToWeeks(movements = [], dateColumns = []) {
   const byDate = {};
   let totalIngresosArs = 0;
   let totalEgresosArs = 0;
   let totalIngresosUsd = 0;
   let totalEgresosUsd = 0;
+
+  // En modo matriz, preservar también los días sin movimientos (ej: días futuros con $0)
+  (dateColumns || []).forEach((dc) => {
+    if (dc?.fecha && !byDate[dc.fecha]) {
+      byDate[dc.fecha] = {
+        id: dc.fecha,
+        week_start: dc.fecha,
+        status: "proyectado",
+        income: {},
+        expense: {},
+        notesObj: {},
+      };
+    }
+  });
 
   movements.forEach((mov) => {
     const f = mov.fecha;
@@ -530,7 +888,7 @@ export function aggregateSheetMovementsToWeeks(movements = []) {
       usd: Number(prev.usd || 0) + Number(mov.montoUsd || 0),
     };
 
-    if (mov.nota) {
+    if (mov.nota && mov.nota !== "CASH LINK" && mov.nota !== "CASH SOCIOS") {
       const noteKey = `${mov.tipo}_${key}`;
       day.notesObj[noteKey] = day.notesObj[noteKey]
         ? `${day.notesObj[noteKey]} | ${mov.nota}`
@@ -596,6 +954,30 @@ export function computeSyncDiff(existingWeeks = [], incomingWeeks = [], modo = "
   }
 
   return { agregadas, actualizadas, sinCambios, eliminadas };
+}
+
+// ============================================================================
+// ESCRITURA BIDIRECCIONAL EN GOOGLE SHEETS (CELDA DE MATRIZ O FILA TABULAR)
+// ============================================================================
+export async function updateMatrixCellInSheet(
+  accessToken,
+  spreadsheetId,
+  sheetName,
+  cellA1,
+  numericValue
+) {
+  const range = `${quoteSheetName(sheetName)}!${cellA1}`;
+  const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+    range
+  )}?valueInputOption=USER_ENTERED`;
+
+  return sheetsFetch(accessToken, url, {
+    method: "PUT",
+    body: JSON.stringify({
+      range,
+      values: [[Number(numericValue) || 0]],
+    }),
+  });
 }
 
 export function buildSheetRowValues(movement, mapping, minLength = 8) {
