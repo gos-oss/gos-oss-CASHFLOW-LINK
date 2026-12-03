@@ -392,14 +392,21 @@ export function GoogleSheetsConnector({
     sheetName,
     headerRow = 1,
     baseCfg = draftConfig,
-    tokenOverride = null
+    tokenOverride = null,
+    gridPropsOverride = null
   ) => {
     const activeToken = tokenOverride || accessToken;
     if (!activeToken || !spreadsheetId || !sheetName) return;
     setLoadingRows(true);
     setErrorMsg("");
     try {
-      const rows = await fetchSheetRawRows(activeToken, spreadsheetId, sheetName);
+      const tabMeta =
+        gridPropsOverride || tabsList.find((t) => t.title === sheetName) || null;
+      const gridProps =
+        tabMeta && tabMeta.columnCount && tabMeta.rowCount
+          ? { columnCount: tabMeta.columnCount, rowCount: tabMeta.rowCount }
+          : null;
+      const rows = await fetchSheetRawRows(activeToken, spreadsheetId, sheetName, gridProps);
       setRawRows(rows);
       const struct = detectSheetStructure(rows);
       const chosenFormat =
@@ -510,8 +517,14 @@ export function GoogleSheetsConnector({
       const meta = await fetchSpreadsheetMeta(activeToken, linkInfo.id);
       setTabsList(meta.sheets || []);
       const firstSheet = meta.sheets?.[0];
+      const byGid =
+        linkInfo.gid !== null && linkInfo.gid !== undefined
+          ? meta.sheets.find((s) => Number(s.sheetId) === Number(linkInfo.gid))
+          : null;
       const chosenSheet =
-        meta.sheets.find((s) => s.title === draftConfig.sheetName) || firstSheet;
+        byGid ||
+        meta.sheets.find((s) => s.title === draftConfig.sheetName) ||
+        firstSheet;
 
       const updated = {
         ...draftConfig,
@@ -523,7 +536,14 @@ export function GoogleSheetsConnector({
       setDraftConfig(updated);
 
       if (chosenSheet?.title) {
-        await loadTabPreview(linkInfo.id, chosenSheet.title, updated.headerRow, updated, activeToken);
+        await loadTabPreview(
+          linkInfo.id,
+          chosenSheet.title,
+          updated.headerRow,
+          updated,
+          activeToken,
+          chosenSheet
+        );
       }
     } catch (err) {
       setErrorMsg(err.message || "No se pudo leer la planilla.");
@@ -875,7 +895,7 @@ export function GoogleSheetsConnector({
                       mapping: DEFAULT_SHEET_CONFIG.mapping,
                     };
                     setDraftConfig(next);
-                    loadTabPreview(draftConfig.spreadsheetId, e.target.value, 1, next);
+                    loadTabPreview(draftConfig.spreadsheetId, e.target.value, 1, next, null, selected || null);
                   }}
                   style={inputStyle}
                 >

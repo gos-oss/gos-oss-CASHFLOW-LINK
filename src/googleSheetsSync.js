@@ -33,30 +33,35 @@ export const DEFAULT_SHEET_CONFIG = {
 
 export function extractSpreadsheetLinkInfo(input) {
   const raw = String(input || "").trim();
-  if (!raw) return { id: "", error: "" };
+  if (!raw) return { id: "", gid: null, error: "" };
+
+  const gidMatch = raw.match(/[?&#]gid=(\d+)/i);
+  const gid = gidMatch && gidMatch[1] !== undefined ? Number(gidMatch[1]) : null;
 
   if (/\/spreadsheets\/(?:u\/\d+\/)?d\/e\/2PACX-/i.test(raw)) {
     return {
       id: "",
+      gid: null,
       error:
         "Ese enlace es de 'Publicar en la web' (/d/e/2PACX-...). Copia la URL normal del navegador mientras editas la planilla (/spreadsheets/d/ID/edit).",
     };
   }
 
   const sheetMatch = raw.match(/\/spreadsheets\/(?:u\/\d+\/)?d\/([a-zA-Z0-9-_]+)/);
-  if (sheetMatch && sheetMatch[1]) return { id: sheetMatch[1], error: "" };
+  if (sheetMatch && sheetMatch[1]) return { id: sheetMatch[1], gid, error: "" };
 
   const driveMatch = raw.match(/\/file\/d\/([a-zA-Z0-9-_]+)/);
-  if (driveMatch && driveMatch[1]) return { id: driveMatch[1], error: "" };
+  if (driveMatch && driveMatch[1]) return { id: driveMatch[1], gid, error: "" };
 
   const queryMatch = raw.match(/[?&]id=([a-zA-Z0-9-_]{15,})/);
-  if (queryMatch && queryMatch[1]) return { id: queryMatch[1], error: "" };
+  if (queryMatch && queryMatch[1]) return { id: queryMatch[1], gid, error: "" };
 
   const idMatch = raw.match(/^[a-zA-Z0-9-_]{15,}$/);
-  if (idMatch) return { id: raw, error: "" };
+  if (idMatch) return { id: raw, gid, error: "" };
 
   return {
     id: "",
+    gid: null,
     error: "Pega la URL completa de Google Sheets (https://docs.google.com/spreadsheets/d/...) o su ID.",
   };
 }
@@ -141,13 +146,38 @@ export async function fetchSpreadsheetMeta(accessToken, spreadsheetId) {
   };
 }
 
-export async function fetchSheetRawRows(accessToken, spreadsheetId, sheetName, maxCols = "ZZ", maxRows = 4000) {
-  const range = `${quoteSheetName(sheetName)}!A1:${maxCols}${maxRows}`;
-  const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
-    range
-  )}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`;
-  const data = await sheetsFetch(accessToken, url);
-  return Array.isArray(data?.values) ? data.values : [];
+export async function fetchSheetRawRows(accessToken, spreadsheetId, sheetName, gridProps = null) {
+  const buildBoundedRange = (colCount, rowCount) => {
+    const safeCols = Math.min(Math.max(1, Number(colCount) || 26), 702);
+    const safeRows = Math.min(Math.max(1, Number(rowCount) || 2000), 10000);
+    return `${quoteSheetName(sheetName)}!A1:${columnIndexToLetter(safeCols - 1)}${safeRows}`;
+  };
+
+  const fetchRange = async (range) => {
+    const url = `${SHEETS_API_BASE}/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(
+      range
+    )}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`;
+    const data = await sheetsFetch(accessToken, url);
+    return Array.isArray(data?.values) ? data.values : [];
+  };
+
+  if (gridProps && typeof gridProps === "object" && gridProps.columnCount && gridProps.rowCount) {
+    return fetchRange(buildBoundedRange(gridProps.columnCount, gridProps.rowCount));
+  }
+
+  // Sin límites conocidos, consultar la pestaña completa o ajustar según metadata real si falla el rango
+  try {
+    return await fetchRange(quoteSheetName(sheetName));
+  } catch (err) {
+    if (err?.status === 400 || /unable to parse range/i.test(err?.message || "")) {
+      const meta = await fetchSpreadsheetMeta(accessToken, spreadsheetId);
+      const tab = meta.sheets.find((s) => s.title === sheetName);
+      if (tab) {
+        return fetchRange(buildBoundedRange(tab.columnCount, tab.rowCount));
+      }
+    }
+    throw err;
+  }
 }
 
 export async function fetchSingleCellValue(accessToken, spreadsheetId, sheetName, cellRef) {
