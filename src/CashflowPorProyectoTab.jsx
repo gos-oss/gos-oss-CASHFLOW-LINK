@@ -289,7 +289,8 @@ export default function CashflowPorProyectoTab({
         Saldo_Final_90D: Math.round(c.saldoFinal / divisor),
         Saldo_Minimo_Proyectado: Math.round(c.saldoMinimo / divisor),
         Dia_Quiebre: c.primerQuiebre || "Sin quiebre",
-        Necesidad_Max_Financiamiento: Math.round(c.necesidadFinanciamiento / divisor),
+        Importe_Quiebre: Math.round((c.importeQuiebre || 0) / divisor),
+        Necesidad_Financiamiento: Math.round(c.necesidadFinanciamiento / divisor),
       };
     });
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(resumenRows), "Resumen Consolidado");
@@ -957,7 +958,7 @@ export default function CashflowPorProyectoTab({
             </div>
           </div>
 
-          {/* 4 INDICADORES CLAVE DE LA VISTA ACTIVA (IDÉNTICOS AL ENCABEZADO DEL EXCEL) */}
+          {/* 4 INDICADORES CLAVE DE LA VISTA ACTIVA */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
             <KpiCard
               label="Saldo Inicial Total"
@@ -966,25 +967,33 @@ export default function CashflowPorProyectoTab({
               color={tokens.ink}
             />
             <KpiCard
-              label="Saldo Mínimo Proyectado"
-              value={formatVal(active90DCalc.saldoMinimo)}
-              sub={`Punto más bajo el ${formatDateShort(active90DCalc.fechaMinimo)}`}
-              color={active90DCalc.saldoMinimo < 0 ? tokens.negative : tokens.positive}
-            />
-            <KpiCard
               label="Día de Quiebre"
               value={active90DCalc.primerQuiebre ? formatDateShort(active90DCalc.primerQuiebre) : "Sin quiebre"}
               sub={
                 active90DCalc.primerQuiebre
-                  ? `Cierre 90D: ${formatVal(active90DCalc.saldoFinal, true)}`
-                  : `Caja positiva los 65 días · Final: ${formatVal(active90DCalc.saldoFinal, true)}`
+                  ? `Primer saldo negativo en proyección 90D`
+                  : `Caja positiva los 65 días hábiles`
               }
               color={active90DCalc.primerQuiebre ? tokens.negative : tokens.positive}
             />
             <KpiCard
-              label="Necesidad Máx. Financiamiento"
+              label="Importe de Quiebre"
+              value={active90DCalc.primerQuiebre ? formatVal(active90DCalc.importeQuiebre) : formatVal(0)}
+              sub={
+                active90DCalc.primerQuiebre
+                  ? `Saldo el ${formatDateShort(active90DCalc.primerQuiebre)} · Mín: ${formatVal(active90DCalc.saldoMinimo, true)}`
+                  : `Cierre 90D: ${formatVal(active90DCalc.saldoFinal, true)}`
+              }
+              color={active90DCalc.primerQuiebre ? tokens.negative : tokens.positive}
+            />
+            <KpiCard
+              label="Necesidad de Financiamiento"
               value={formatVal(active90DCalc.necesidadFinanciamiento)}
-              sub={`Egresos 90D: ${formatVal(active90DCalc.totalEgresos, true)} · Posición: ${formatVal(active90DCalc.posicionNeta, true)}`}
+              sub={
+                active90DCalc.necesidadFinanciamiento > 0
+                  ? `Pico máx. el ${formatDateShort(active90DCalc.fechaMinimo)} · Cierre: ${formatVal(active90DCalc.saldoFinal, true)}`
+                  : `Egresos 90D: ${formatVal(active90DCalc.totalEgresos, true)} · Posición: ${formatVal(active90DCalc.posicionNeta, true)}`
+              }
               color={active90DCalc.necesidadFinanciamiento > 0 ? tokens.negative : tokens.positive}
             />
           </div>
@@ -1015,8 +1024,9 @@ export default function CashflowPorProyectoTab({
                       <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Egresos 90D</th>
                       <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Posición 90D</th>
                       <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Saldo Final</th>
-                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Día Quiebre</th>
-                      <th style={{ padding: "10px 16px", textAlign: "right", fontWeight: 700 }}>Necesidad Máx.</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Día de Quiebre</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Importe de Quiebre</th>
+                      <th style={{ padding: "10px 16px", textAlign: "right", fontWeight: 700 }}>Necesidad Financiamiento</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1069,8 +1079,11 @@ export default function CashflowPorProyectoTab({
                           <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontSize: 11.5, color: c.primerQuiebre ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
                             {c.primerQuiebre ? formatDateShort(c.primerQuiebre) : "Sin quiebre"}
                           </td>
+                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.primerQuiebre ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
+                            {c.primerQuiebre ? formatVal(c.importeQuiebre) : formatVal(0)}
+                          </td>
                           <td style={{ padding: "11px 16px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.necesidadFinanciamiento > 0 ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
-                            {c.necesidadFinanciamiento > 0 ? formatVal(c.necesidadFinanciamiento) : "$0"}
+                            {c.necesidadFinanciamiento > 0 ? formatVal(c.necesidadFinanciamiento) : formatVal(0)}
                           </td>
                         </tr>
                       );

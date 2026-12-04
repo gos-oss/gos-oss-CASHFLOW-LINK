@@ -4470,42 +4470,66 @@ function ResumenTab({
             )}
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))", gap: 12 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12 }}>
             {[
               { key: "cash_link", name: "Cash Link", data: consolidado90DSummary.cash_link },
               { key: "boulevard", name: "Boulevard", data: consolidado90DSummary.boulevard },
               { key: "neuquen", name: "Neuquén", data: consolidado90DSummary.neuquen },
               { key: "300_t3_t4", name: "#300 T3-T4", data: consolidado90DSummary["300_t3_t4"] },
               { key: "consolidado", name: "Consolidado Grupo", data: consolidado90DSummary.consolidado, isCons: true },
-            ].map((item) => (
-              <div
-                key={item.key}
-                onClick={onIrACashflowProyectos}
-                style={{
-                  background: item.isCons ? tokens.ink : "#F8F9F6",
-                  color: item.isCons ? "#FFFFFF" : tokens.ink,
-                  border: `1px solid ${item.isCons ? tokens.ink : colorLineaSuave}`,
-                  borderRadius: 8,
-                  padding: "12px 14px",
-                  cursor: "pointer",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 4,
-                }}
-              >
-                <div style={{ fontSize: 11, fontWeight: 700, color: item.isCons ? tokens.gold : tokens.textMuted, textTransform: "uppercase" }}>
-                  {item.name}
+            ].map((item) => {
+              const hasQuiebre = Boolean(item.data.primerQuiebre);
+              const mutedColor = item.isCons ? "#CBD5E1" : tokens.textMuted;
+              const dangerColor = item.isCons ? "#FCA5A5" : tokens.negative;
+              const okColor = item.isCons ? "#86EFAC" : tokens.positive;
+              return (
+                <div
+                  key={item.key}
+                  onClick={onIrACashflowProyectos}
+                  style={{
+                    background: item.isCons ? tokens.ink : "#F8F9F6",
+                    color: item.isCons ? "#FFFFFF" : tokens.ink,
+                    border: `1px solid ${item.isCons ? tokens.ink : colorLineaSuave}`,
+                    borderRadius: 8,
+                    padding: "13px 14px",
+                    cursor: "pointer",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 6, borderBottom: `1px solid ${item.isCons ? "rgba(255,255,255,0.12)" : colorLineaSuave}`, paddingBottom: 7 }}>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: item.isCons ? tokens.gold : tokens.textMuted, textTransform: "uppercase", letterSpacing: "0.4px" }}>
+                      {item.name}
+                    </span>
+                    <span style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontSize: 12, fontWeight: 700, color: item.data.saldoFinal >= 0 ? okColor : dangerColor }}>
+                      {item.data.saldoFinal < 0 ? "-" : ""}$ {fmt(Math.abs(item.data.saldoFinal))}
+                    </span>
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 11.5 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <span style={{ color: mutedColor }}>Día de quiebre</span>
+                      <span style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, color: hasQuiebre ? dangerColor : okColor }}>
+                        {hasQuiebre ? formatDate(item.data.primerQuiebre) : "Sin quiebre"}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <span style={{ color: mutedColor }}>Importe de quiebre</span>
+                      <span style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, color: hasQuiebre ? dangerColor : okColor }}>
+                        {hasQuiebre ? `-$ ${fmt(Math.abs(item.data.importeQuiebre || 0))}` : "$ 0"}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <span style={{ color: mutedColor }}>Necesidad financ.</span>
+                      <span style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, color: item.data.necesidadFinanciamiento > 0 ? dangerColor : okColor }}>
+                        {item.data.necesidadFinanciamiento > 0 ? `$ ${fmt(item.data.necesidadFinanciamiento)}` : "$ 0"}
+                      </span>
+                    </div>
+                  </div>
                 </div>
-                <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontSize: 16, fontWeight: 700, color: item.data.saldoFinal >= 0 ? (item.isCons ? "#86EFAC" : tokens.positive) : (item.isCons ? "#FCA5A5" : tokens.negative) }}>
-                  {item.data.saldoFinal < 0 ? "-" : ""}$ {fmt(Math.abs(item.data.saldoFinal))}
-                </div>
-                <div style={{ fontSize: 11, color: item.isCons ? "#CBD5E1" : tokens.textMuted }}>
-                  {item.data.necesidadFinanciamiento > 0
-                    ? `Quiebre: ${formatDate(item.data.primerQuiebre)}`
-                    : "Sin quiebre en 90D"}
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

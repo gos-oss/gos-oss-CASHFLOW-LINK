@@ -654,6 +654,7 @@ export function calcular90DEntity(entity) {
   let saldoMinimo = Infinity;
   let fechaMinimo = DIAS_90D[0]?.fecha || "";
   let primerQuiebre = null;
+  let importeQuiebre = 0;
 
   const serieDiaria = DIAS_90D.map((d) => {
     // Si existe un arqueo / ajuste de apertura explícito en la fecha, se aplica igual que en la planilla oficial
@@ -678,6 +679,7 @@ export function calcular90DEntity(entity) {
     }
     if (saldoFinal < 0 && !primerQuiebre) {
       primerQuiebre = d.fecha;
+      importeQuiebre = saldoFinal;
     }
 
     return {
@@ -727,6 +729,7 @@ export function calcular90DEntity(entity) {
     saldoMinimo,
     fechaMinimo,
     primerQuiebre,
+    importeQuiebre,
     necesidadFinanciamiento,
     serieDiaria,
     serieMensual,
