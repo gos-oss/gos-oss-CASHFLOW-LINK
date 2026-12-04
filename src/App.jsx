@@ -20,11 +20,20 @@ import {
   CalendarDays, Calendar, Scale, Percent, TrendingDown, TrendingUp, DollarSign, Activity, Wand2, RotateCcw, Upload,
   Cpu, Building2, Users, HardHat, FileSpreadsheet, CheckCircle2, XCircle, Loader2, Clock,
   ShieldCheck, ArrowUpRight, ArrowDownRight, Layers, Plus,
-  Menu, X, Smartphone, Receipt
+  Menu, X, Smartphone, Receipt, FolderKanban
 } from "lucide-react";
 import { PWAInstallButton } from "./PWAInstallButton";
 
 import PresupuestoAnualTab from "./PresupuestoAnualTab";
+import CashflowPorProyectoTab from "./CashflowPorProyectoTab";
+import { CASHFLOW_PROYECTOS_STORAGE_ID } from "./cashflowProyectosData";
+import {
+  CASHFLOW_90D_STORAGE_ID,
+  DIAS_90D,
+  buildDefault90DData,
+  calcular90DEntity,
+  merge90DEntities,
+} from "./cashflow90dData";
 import StockDisponibleTab from "./StockDisponibleTab";
 import ProyectosTab from "./ProyectosTab";
 import CuentasCorrientesTab from "./CuentasCorrientesTab";
@@ -557,6 +566,7 @@ const DEFAULT_REAL_WEEKS = [
 const NAV = [
   { id: "resumen", label: "Resumen", icon: Compass },
   { id: "presupuesto", label: "Presupuesto Anual", icon: BarChart3 },
+  { id: "cashflow-proyectos", label: "Cashflow Proyectos", icon: FolderKanban },
   { id: "proyectos", label: "Proyectos", icon: HardHat },
   { id: "stock", label: "Stock Disponible", icon: Building2 },
   { id: "cuentas", label: "Cuentas Corrientes", icon: Receipt },
@@ -600,6 +610,20 @@ export default function App() {
       if (saved) return { ...DEFAULT_SHEET_CONFIG, ...JSON.parse(saved) };
     } catch {}
     return DEFAULT_SHEET_CONFIG;
+  });
+  const [savedProjectCashflows, setSavedProjectCashflows] = useState(() => {
+    try {
+      const saved = typeof window !== "undefined" && window.localStorage.getItem("cf_" + CASHFLOW_PROYECTOS_STORAGE_ID);
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return null;
+  });
+  const [saved90DData, setSaved90DData] = useState(() => {
+    try {
+      const saved = typeof window !== "undefined" && window.localStorage.getItem("cf_" + CASHFLOW_90D_STORAGE_ID);
+      if (saved) return JSON.parse(saved);
+    } catch {}
+    return null;
   });
   const [sheetMovements, setSheetMovements] = useState([]);
   const [sheetMatrixMeta, setSheetMatrixMeta] = useState({
@@ -742,9 +766,32 @@ export default function App() {
         } catch {}
       }
 
+      const projCfRow = pData.find(r => r.id === CASHFLOW_PROYECTOS_STORAGE_ID);
+      if (projCfRow?.data) {
+        setSavedProjectCashflows(projCfRow.data);
+        try {
+          window.localStorage.setItem("cf_" + CASHFLOW_PROYECTOS_STORAGE_ID, JSON.stringify(projCfRow.data));
+        } catch {}
+      }
+
+      const panel90DRow = pData.find(r => r.id === CASHFLOW_90D_STORAGE_ID);
+      if (panel90DRow?.data) {
+        setSaved90DData(panel90DRow.data);
+        try {
+          window.localStorage.setItem("cf_" + CASHFLOW_90D_STORAGE_ID, JSON.stringify(panel90DRow.data));
+        } catch {}
+      }
+
       let planesTemporales = {};
       pData.forEach(r => {
-        if (r.id !== "mapping" && r.id !== "gsheets_cashflow_config") planesTemporales[r.id] = r.data;
+        if (
+          r.id !== "mapping" &&
+          r.id !== "gsheets_cashflow_config" &&
+          r.id !== CASHFLOW_PROYECTOS_STORAGE_ID &&
+          r.id !== CASHFLOW_90D_STORAGE_ID
+        ) {
+          planesTemporales[r.id] = r.data;
+        }
       });
 
       // Migración: si el 2026 todavía tiene el esquema viejo (Proyectos como una sola fila
@@ -833,6 +880,111 @@ export default function App() {
     await supabase.from("cashflow_plan").upsert({ id: "mapping", data: nuevoMapeo });
     alert("Mapeo actualizado.");
   };
+
+  const guardarProjectCashflows = useCallback(async (nextFlows) => {
+    setSavedProjectCashflows(nextFlows);
+    try {
+      window.localStorage.setItem("cf_" + CASHFLOW_PROYECTOS_STORAGE_ID, JSON.stringify(nextFlows));
+    } catch {}
+    await supabase.from("cashflow_plan").upsert({ id: CASHFLOW_PROYECTOS_STORAGE_ID, data: nextFlows });
+  }, []);
+
+  const guardar90DData = useCallback(async (next90D) => {
+    setSaved90DData(next90D);
+    try {
+      window.localStorage.setItem("cf_" + CASHFLOW_90D_STORAGE_ID, JSON.stringify(next90D));
+    } catch {}
+    await supabase.from("cashflow_plan").upsert({ id: CASHFLOW_90D_STORAGE_ID, data: next90D });
+  }, []);
+
+  const syncCashLink90DToMain = useCallback(async (data90d, tcVal = 1680) => {
+    const linkEnt = data90d?.cash_link || buildDefault90DData().cash_link;
+    const ingKeyMap = {
+      ingresos_sigma: "otrosIngresos",
+      posibles_ventas: "posiblesVentas",
+      cobranzas_cuotas: "cobranzasCuotas",
+      otros: "otrosIngresos",
+    };
+    const egKeyMap = {
+      socios: "socios",
+      cheques_emitidos: "chequesEmitidos",
+      prestamos: "prestamos",
+      sueldos_oficina: "sueldosOficina",
+      cargas_sociales: "cargasSociales",
+      quincena_obra: "quincenaObra",
+      planes_impuestos: "planesImpuestos",
+      tarjetas: "tarjetas",
+      externos: "externos",
+      seguros: "seguros",
+      mensuales: "mensuales",
+      renta_anticipada: "rentaAnticipada",
+      baja_clientes: "bajaClientes",
+      cupos_link: "cuposLink",
+      colonia: "colonia",
+      pagos_del_dia: "pagosDia",
+      otros: "otrosEgresos",
+      rrhh: "rrhh",
+      mkt: "mkt",
+      tdys_et: "tdysEt",
+      cx: "cx",
+      post_venta: "postVenta",
+      contratistas: "contratistas",
+      proveedores: "proveedores",
+    };
+
+    const newWeeks = DIAS_90D.map((d) => {
+      const income = {};
+      const expense = {};
+      (linkEnt.ingresos || []).forEach((r) => {
+        const val = Number(r.valores?.[d.fecha] || 0);
+        if (val !== 0) {
+          const k = ingKeyMap[r.id] || `custom_${r.id}`;
+          income[k] = { ars: (income[k]?.ars || 0) + val, usd: 0 };
+        }
+      });
+      (linkEnt.egresos || []).forEach((r) => {
+        const val = Number(r.valores?.[d.fecha] || 0);
+        if (val !== 0) {
+          const k = egKeyMap[r.id] || `custom_${r.id}`;
+          expense[k] = { ars: (expense[k]?.ars || 0) + val, usd: 0 };
+        }
+      });
+      return {
+        id: d.fecha,
+        week_start: d.fecha,
+        status: d.dia === 1 ? "real" : "proyectado",
+        income,
+        expense,
+      };
+    });
+
+    await supabase.from("cashflow_weeks").delete().neq("id", "never_match_row");
+    await supabase.from("cashflow_weeks").upsert(newWeeks);
+    await supabase.from("cashflow_settings").upsert([
+      {
+        id: "arqueo_2026-12-03",
+        fecha_corte: "2026-12-03",
+        saldo_efectivo: 0,
+        saldo_banco: Number(linkEnt.saldoInicial || 245816011),
+        tipo_cambio: Number(tcVal || 1680),
+      },
+      {
+        id: "arqueo_2026-12-04",
+        fecha_corte: "2026-12-04",
+        saldo_efectivo: 0,
+        saldo_banco: Number(linkEnt.ajustesSaldo?.["2026-12-04"] || 140967933),
+        tipo_cambio: Number(tcVal || 1680),
+      },
+      {
+        id: "tc_2026-12-03",
+        fecha_corte: "2026-12-03",
+        saldo_efectivo: Number(tcVal || 1680),
+        saldo_banco: 0,
+        tipo_cambio: Number(tcVal || 1680),
+      },
+    ]);
+    await fetchData();
+  }, []);
 
   const handleImportarSemanas = async (semanasNuevas) => {
     await supabase.from("cashflow_weeks").upsert(semanasNuevas);
@@ -2116,6 +2268,22 @@ export default function App() {
     };
   }, [procesadas, arqueosList, expenseCats, weeks, tcList, planesFondos]);
 
+  const consolidado90DSummary = useMemo(() => {
+    const active = (saved90DData && saved90DData.cash_link && saved90DData.boulevard && saved90DData.neuquen && saved90DData["300_t3_t4"])
+      ? saved90DData
+      : buildDefault90DData();
+    const proys = merge90DEntities("proyectos", "Cash Proyectos", [active.boulevard, active.neuquen, active["300_t3_t4"]]);
+    const cons = merge90DEntities("consolidado", "Consolidado Grupo", [active.cash_link, proys]);
+    return {
+      cash_link: calcular90DEntity(active.cash_link),
+      boulevard: calcular90DEntity(active.boulevard),
+      neuquen: calcular90DEntity(active.neuquen),
+      "300_t3_t4": calcular90DEntity(active["300_t3_t4"]),
+      proyectos: calcular90DEntity(proys),
+      consolidado: calcular90DEntity(cons),
+    };
+  }, [saved90DData]);
+
   if (!loaded) return <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100vh", background: tokens.ink, color: "#fff", fontFamily: tokens.fontBody }}><style>{fontImport}</style>Iniciando entorno seguro…</div>;
 
   return (
@@ -2316,6 +2484,8 @@ export default function App() {
             onIrAConfig={() => setTab("configuracion")}
             onIrAMonitor={() => setTab("monitor")}
             onIrAPresupuesto={() => setTab("presupuesto")}
+            onIrACashflowProyectos={() => setTab("cashflow-proyectos")}
+            consolidado90DSummary={consolidado90DSummary}
             onCargarDemo={handleRestaurarDatosImagen}
           />
         )}
@@ -2349,6 +2519,20 @@ export default function App() {
             dailyIncomeCats={incomeCats} dailyExpenseCats={expenseCats} 
             fmt={fmt} planesFondos={planesFondos} mappingGuardado={mapping}
             onGuardarPlan={guardarPlanDeFondos} onGuardarMapeo={guardarMapeo} tcList={tcList} 
+          />
+        )}
+
+        {tab === "cashflow-proyectos" && (
+          <CashflowPorProyectoTab
+            tcList={tcList}
+            planesFondos={planesFondos}
+            arqueosList={arqueosList}
+            fmt={fmt}
+            savedProjectCashflows={savedProjectCashflows}
+            onSaveProjectCashflows={guardarProjectCashflows}
+            saved90DData={saved90DData}
+            onSave90DData={guardar90DData}
+            onSyncLink90DToMain={syncCashLink90DToMain}
           />
         )}
 
@@ -3073,6 +3257,8 @@ function ResumenTab({
   onIrAConfig,
   onIrAMonitor,
   onIrAPresupuesto,
+  onIrACashflowProyectos,
+  consolidado90DSummary,
   onCargarDemo
 }) {
   const [rangoFiltro, setRangoFiltro] = useState("13_semanas"); // "13_semanas" | "anio_2026" | "proyecciones"
@@ -4238,6 +4424,91 @@ function ResumenTab({
         </div>
 
       </div>
+
+      {/* 4B. RESUMEN CONSOLIDADO 90D: CASH LINK + PROYECTOS (BOULEVARD, NEUQUÉN, #300 T3-T4) */}
+      {consolidado90DSummary && (
+        <div style={{
+          background: tokens.surface,
+          borderRadius: 12,
+          border: `1px solid ${colorLineaFuerte}`,
+          padding: "20px 24px",
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+          boxShadow: "0 2px 8px rgba(0,0,0,0.03)",
+        }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
+            <div>
+              <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.6px", color: tokens.gold }}>
+                Proyección 90 Días · Corte 03/12/2026 (TC $1.680)
+              </div>
+              <h3 style={{ margin: "2px 0 0", fontFamily: tokens.fontDisplay, fontSize: 18, fontWeight: 600, color: tokens.ink }}>
+                Consolidado Grupo (Cash Link + Proyectos)
+              </h3>
+            </div>
+            {onIrACashflowProyectos && (
+              <button
+                type="button"
+                onClick={onIrACashflowProyectos}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  padding: "8px 14px",
+                  background: tokens.ink,
+                  color: "#fff",
+                  border: "none",
+                  borderRadius: 6,
+                  fontWeight: 600,
+                  fontSize: 12.5,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                Abrir Panel Proyectos & Consolidado <ChevronRight size={14} color={tokens.gold} />
+              </button>
+            )}
+          </div>
+
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))", gap: 12 }}>
+            {[
+              { key: "cash_link", name: "Cash Link", data: consolidado90DSummary.cash_link },
+              { key: "boulevard", name: "Boulevard", data: consolidado90DSummary.boulevard },
+              { key: "neuquen", name: "Neuquén", data: consolidado90DSummary.neuquen },
+              { key: "300_t3_t4", name: "#300 T3-T4", data: consolidado90DSummary["300_t3_t4"] },
+              { key: "consolidado", name: "Consolidado Grupo", data: consolidado90DSummary.consolidado, isCons: true },
+            ].map((item) => (
+              <div
+                key={item.key}
+                onClick={onIrACashflowProyectos}
+                style={{
+                  background: item.isCons ? tokens.ink : "#F8F9F6",
+                  color: item.isCons ? "#FFFFFF" : tokens.ink,
+                  border: `1px solid ${item.isCons ? tokens.ink : colorLineaSuave}`,
+                  borderRadius: 8,
+                  padding: "12px 14px",
+                  cursor: "pointer",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 4,
+                }}
+              >
+                <div style={{ fontSize: 11, fontWeight: 700, color: item.isCons ? tokens.gold : tokens.textMuted, textTransform: "uppercase" }}>
+                  {item.name}
+                </div>
+                <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontSize: 16, fontWeight: 700, color: item.data.saldoFinal >= 0 ? (item.isCons ? "#86EFAC" : tokens.positive) : (item.isCons ? "#FCA5A5" : tokens.negative) }}>
+                  {item.data.saldoFinal < 0 ? "-" : ""}$ {fmt(Math.abs(item.data.saldoFinal))}
+                </div>
+                <div style={{ fontSize: 11, color: item.isCons ? "#CBD5E1" : tokens.textMuted }}>
+                  {item.data.necesidadFinanciamiento > 0
+                    ? `Quiebre: ${formatDate(item.data.primerQuiebre)}`
+                    : "Sin quiebre en 90D"}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 5. BANNER: MONITOR FINANCIERO LINK */}
       <div style={{
