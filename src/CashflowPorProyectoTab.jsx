@@ -1,8 +1,8 @@
 import React, { useState, useMemo, useEffect } from "react";
 import * as XLSX from "xlsx";
 import {
-  ResponsiveContainer, ComposedChart, Bar, Line, XAxis, YAxis,
-  CartesianGrid, Tooltip, ReferenceLine, Legend
+  ResponsiveContainer, ComposedChart, Area, Line, XAxis, YAxis,
+  CartesianGrid, Tooltip, ReferenceLine, ReferenceDot, Legend
 } from "recharts";
 import {
   Download, RotateCcw, Plus, Trash2, ChevronDown, ChevronRight,
@@ -100,8 +100,10 @@ export default function CashflowPorProyectoTab({
   }, [saved90DData]);
 
   const [tab90D, setTab90D] = useState("consolidado"); // "consolidado" | "cash_link" | "proyectos" | "boulevard" | "neuquen" | "300_t3_t4"
-  const [escala90D, setEscala90D] = useState("mensual"); // "mensual" | "diaria"
+  const [escala90D, setEscala90D] = useState("mensual"); // "mensual" | "diaria" (para la planilla matricial)
   const [mesFiltro90D, setMesFiltro90D] = useState("TODOS"); // "TODOS" | "2026-12" | "2027-01" | "2027-02" | "2027-03"
+  const [chartMode90D, setChartMode90D] = useState("saldo"); // "saldo" | "flujos" | "comparativa"
+  const [chartMes90D, setChartMes90D] = useState("TODOS"); // "TODOS" | "2026-12" | "2027-01" | "2027-02" | "2027-03"
   const [openSections90D, setOpenSections90D] = useState({
     link: true,
     proyectos: true,
@@ -607,50 +609,79 @@ export default function CashflowPorProyectoTab({
     showToast("Excel anual exportado");
   };
 
-  // Datos para el gráfico del Panel 90D
-  const chartData90D = useMemo(() => {
-    if (tab90D === "consolidado") {
-      if (escala90D === "mensual") {
-        return MESES_90D.map((m, i) => ({
-          label: m.label,
-          linkSaldo: Math.round((calcs90D.cash_link.serieMensual[i]?.saldoAcumulado || 0) / divisor),
-          proySaldo: Math.round((calcs90D.proyectos.serieMensual[i]?.saldoAcumulado || 0) / divisor),
-          consSaldo: Math.round((calcs90D.consolidado.serieMensual[i]?.saldoAcumulado || 0) / divisor),
-          ingresos: Math.round((calcs90D.consolidado.serieMensual[i]?.ingresos || 0) / divisor),
-          egresos: Math.round((calcs90D.consolidado.serieMensual[i]?.egresos || 0) / divisor),
-        }));
-      }
-      return diasVisibles90D.map((d) => {
-        const idx = d.dia - 1;
-        return {
-          label: `${d.fecha.slice(8, 10)}/${d.fecha.slice(5, 7)}`,
-          linkSaldo: Math.round((calcs90D.cash_link.serieDiaria[idx]?.saldoAcumulado || 0) / divisor),
-          proySaldo: Math.round((calcs90D.proyectos.serieDiaria[idx]?.saldoAcumulado || 0) / divisor),
-          consSaldo: Math.round((calcs90D.consolidado.serieDiaria[idx]?.saldoAcumulado || 0) / divisor),
-          ingresos: Math.round((calcs90D.consolidado.serieDiaria[idx]?.ingresos || 0) / divisor),
-          egresos: Math.round((calcs90D.consolidado.serieDiaria[idx]?.egresos || 0) / divisor),
-        };
-      });
-    }
+  // Datos diarios para el gráfico del Panel 90D (siempre refleja movimiento diario, independiente de si la tabla está agrupada por mes)
+  const chartDias90D = useMemo(() => {
+    if (chartMes90D === "TODOS") return DIAS_90D;
+    return DIAS_90D.filter((d) => d.mes === chartMes90D);
+  }, [chartMes90D]);
 
-    if (escala90D === "mensual") {
-      return active90DCalc.serieMensual.map((m) => ({
-        label: m.label,
-        ingresos: Math.round(m.ingresos / divisor),
-        egresos: Math.round(m.egresos / divisor),
-        saldo: Math.round(m.saldoAcumulado / divisor),
-      }));
-    }
-    return diasVisibles90D.map((d) => {
-      const s = active90DCalc.serieDiaria[d.dia - 1] || { ingresos: 0, egresos: 0, saldoAcumulado: 0 };
+  const chartData90D = useMemo(() => {
+    return chartDias90D.map((d) => {
+      const idx = d.dia - 1;
+      const act = active90DCalc.serieDiaria[idx] || { apertura: 0, ingresos: 0, egresos: 0, posicion: 0, saldoAcumulado: 0 };
+      const cons = calcs90D.consolidado.serieDiaria[idx] || { saldoAcumulado: 0 };
+      const link = calcs90D.cash_link.serieDiaria[idx] || { saldoAcumulado: 0 };
+      const proy = calcs90D.proyectos.serieDiaria[idx] || { saldoAcumulado: 0 };
+      const blv = calcs90D.boulevard.serieDiaria[idx] || { saldoAcumulado: 0 };
+      const nqn = calcs90D.neuquen.serieDiaria[idx] || { saldoAcumulado: 0 };
+      const t300 = calcs90D["300_t3_t4"].serieDiaria[idx] || { saldoAcumulado: 0 };
+
       return {
+        dia: d.dia,
+        fecha: d.fecha,
         label: `${d.fecha.slice(8, 10)}/${d.fecha.slice(5, 7)}`,
-        ingresos: Math.round(s.ingresos / divisor),
-        egresos: Math.round(s.egresos / divisor),
-        saldo: Math.round(s.saldoAcumulado / divisor),
+        apertura: Math.round(act.apertura / divisor),
+        ingresos: Math.round(act.ingresos / divisor),
+        egresos: Math.round(act.egresos / divisor),
+        posicion: Math.round(act.posicion / divisor),
+        saldo: Math.round(act.saldoAcumulado / divisor),
+        consSaldo: Math.round(cons.saldoAcumulado / divisor),
+        linkSaldo: Math.round(link.saldoAcumulado / divisor),
+        proySaldo: Math.round(proy.saldoAcumulado / divisor),
+        blvSaldo: Math.round(blv.saldoAcumulado / divisor),
+        nqnSaldo: Math.round(nqn.saldoAcumulado / divisor),
+        t300Saldo: Math.round(t300.saldoAcumulado / divisor),
       };
     });
-  }, [tab90D, escala90D, calcs90D, active90DCalc, diasVisibles90D, divisor]);
+  }, [chartDias90D, active90DCalc, calcs90D, divisor]);
+
+  const chartMeta90D = useMemo(() => {
+    if (!chartData90D.length) {
+      return { splitOffset: 0.5, minPoint: null, breakPoint: null, apertura: 0, cierre: 0 };
+    }
+    const field = tab90D === "consolidado" ? "consSaldo" : "saldo";
+    let maxVal = -Infinity;
+    let minVal = Infinity;
+    let minPoint = chartData90D[0];
+    let breakPoint = null;
+
+    chartData90D.forEach((pt) => {
+      const v = Number(pt[field] || 0);
+      if (v > maxVal) maxVal = v;
+      if (v < minVal) {
+        minVal = v;
+        minPoint = pt;
+      }
+      if (v < 0 && !breakPoint) {
+        breakPoint = pt;
+      }
+    });
+
+    let splitOffset = 0.5;
+    if (maxVal <= 0) splitOffset = 0;
+    else if (minVal >= 0) splitOffset = 1;
+    else splitOffset = maxVal / (maxVal - minVal);
+
+    return {
+      splitOffset,
+      minPoint,
+      breakPoint,
+      apertura: chartData90D[0].apertura,
+      cierre: chartData90D[chartData90D.length - 1][field],
+      firstFecha: chartData90D[0].fecha,
+      lastFecha: chartData90D[chartData90D.length - 1].fecha,
+    };
+  }, [chartData90D, tab90D]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
@@ -1094,54 +1125,327 @@ export default function CashflowPorProyectoTab({
             </div>
           )}
 
-          {/* GRÁFICO EVOLUCIÓN 90D */}
-          <div style={{ background: tokens.surface, border: `1px solid ${tokens.rule}`, borderRadius: 10, padding: "16px 18px" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10, flexWrap: "wrap", gap: 8 }}>
-              <div style={{ fontFamily: tokens.fontDisplay, fontSize: 15.5, fontWeight: 600, color: tokens.ink }}>
-                {tab90D === "consolidado"
-                  ? `Curva de Caja Consolidada: Cash Link vs Cash Proyectos vs Consolidado (${escala90D === "mensual" ? "Mensual" : "65 Días"} · ${moneda})`
-                  : `Flujo ${active90DEntity?.nombre || ""} (${escala90D === "mensual" ? "Mensual" : "65 Días"} · ${moneda})`}
+          {/* GRÁFICO EVOLUCIÓN DIARIA 90D */}
+          <div style={{ background: tokens.surface, border: `1px solid ${tokens.rule}`, borderRadius: 10, padding: "18px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
+              <div>
+                <h3 style={{ margin: 0, fontFamily: tokens.fontDisplay, fontSize: 16.5, fontWeight: 600, color: tokens.ink }}>
+                  {chartMode90D === "comparativa"
+                    ? "Comparativa Diaria por Unidad · Consolidado vs Link vs Proyectos"
+                    : chartMode90D === "flujos"
+                    ? `Flujo Diario de Ingresos vs Egresos · ${active90DEntity?.nombre || ""}`
+                    : tab90D === "consolidado"
+                    ? "Evolución Diaria de Caja · Consolidado vs Cash Link vs Cash Proyectos"
+                    : `Evolución Diaria de Saldo Acumulado · ${active90DEntity?.nombre || ""}`}
+                </h3>
+                <div style={{ fontSize: 12, color: tokens.textMuted, marginTop: 2 }}>
+                  Trayectoria día a día ({chartData90D.length} días hábiles · {moneda}) · Umbral de solvencia en {simbolo}0
+                </div>
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                {/* Selector de vista del gráfico */}
+                <div style={{ display: "inline-flex", background: "#F3F4F0", borderRadius: 7, padding: 3, border: `1px solid ${tokens.rule}` }}>
+                  {[
+                    { id: "saldo", label: "Curva de Caja" },
+                    { id: "flujos", label: "Ingresos vs Egresos" },
+                    { id: "comparativa", label: "Por Unidad" },
+                  ].map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setChartMode90D(m.id)}
+                      style={{
+                        padding: "5px 11px",
+                        borderRadius: 5,
+                        border: "none",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                        whiteSpace: "nowrap",
+                        background: chartMode90D === m.id ? tokens.ink : "transparent",
+                        color: chartMode90D === m.id ? "#FFFFFF" : tokens.textMuted,
+                        transition: "all 0.15s ease",
+                      }}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Zoom rápido por mes en el gráfico */}
+                <div style={{ display: "inline-flex", background: "#F3F4F0", borderRadius: 7, padding: 3, border: `1px solid ${tokens.rule}` }}>
+                  {[
+                    { id: "TODOS", label: "65D" },
+                    { id: "2026-12", label: "Dic" },
+                    { id: "2027-01", label: "Ene" },
+                    { id: "2027-02", label: "Feb" },
+                    { id: "2027-03", label: "Mar" },
+                  ].map((mz) => (
+                    <button
+                      key={mz.id}
+                      type="button"
+                      onClick={() => setChartMes90D(mz.id)}
+                      style={{
+                        padding: "5px 8px",
+                        borderRadius: 5,
+                        border: "none",
+                        fontSize: 11,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                        whiteSpace: "nowrap",
+                        background: chartMes90D === mz.id ? "#FFFFFF" : "transparent",
+                        color: chartMes90D === mz.id ? tokens.ink : tokens.textMuted,
+                        boxShadow: chartMes90D === mz.id ? "0 1px 2px rgba(14,21,36,0.08)" : "none",
+                      }}
+                    >
+                      {mz.label}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
-            <div style={{ width: "100%", height: 280 }}>
+
+            <div style={{ width: "100%", height: 340 }}>
               <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={chartData90D} margin={{ top: 8, right: 16, left: 10, bottom: 4 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#E5E8E1" />
-                  <XAxis dataKey="label" tick={{ fontSize: 11, fill: tokens.textMuted }} />
+                <ComposedChart data={chartData90D} margin={{ top: 12, right: 18, left: 4, bottom: 4 }}>
+                  <defs>
+                    <linearGradient id="splitSaldo90DFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={tokens.positive} stopOpacity={0.24} />
+                      <stop offset={`${(chartMeta90D.splitOffset * 100).toFixed(2)}%`} stopColor={tokens.positive} stopOpacity={0.04} />
+                      <stop offset={`${(chartMeta90D.splitOffset * 100).toFixed(2)}%`} stopColor={tokens.negative} stopOpacity={0.06} />
+                      <stop offset="100%" stopColor={tokens.negative} stopOpacity={0.24} />
+                    </linearGradient>
+                    <linearGradient id="ingresosLineFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={tokens.positive} stopOpacity={0.18} />
+                      <stop offset="100%" stopColor={tokens.positive} stopOpacity={0.01} />
+                    </linearGradient>
+                    <linearGradient id="egresosLineFill" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={tokens.negative} stopOpacity={0.18} />
+                      <stop offset="100%" stopColor={tokens.negative} stopOpacity={0.01} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#EAECE7" />
+                  <XAxis
+                    dataKey="label"
+                    axisLine={false}
+                    tickLine={false}
+                    minTickGap={26}
+                    tick={{ fontSize: 11, fill: tokens.textMuted, fontFamily: tokens.fontMono }}
+                    dy={6}
+                  />
                   <YAxis
-                    tick={{ fontSize: 11, fill: tokens.textMuted }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={72}
+                    tick={{ fontSize: 11, fill: tokens.textMuted, fontFamily: tokens.fontMono }}
                     tickFormatter={(v) => {
                       const abs = Math.abs(v);
                       const s = v < 0 ? "-" : "";
-                      if (abs >= 1e9) return `${s}${(abs / 1e9).toFixed(1)}B`;
-                      if (abs >= 1e6) return `${s}${(abs / 1e6).toFixed(0)}M`;
-                      if (abs >= 1e3) return `${s}${(abs / 1e3).toFixed(0)}K`;
-                      return v;
+                      if (abs >= 1e9) return `${s}${simbolo}${(abs / 1e9).toFixed(1)}B`;
+                      if (abs >= 1e6) return `${s}${simbolo}${(abs / 1e6).toFixed(0)}M`;
+                      if (abs >= 1e3) return `${s}${simbolo}${(abs / 1e3).toFixed(0)}K`;
+                      return `${s}${simbolo}${v}`;
                     }}
                   />
                   <Tooltip
-                    formatter={(value, name) => [`${simbolo} ${fmt(value)}`, name]}
-                    contentStyle={{ borderRadius: 8, border: `1px solid ${tokens.rule}`, fontSize: 12 }}
+                    cursor={{ stroke: "#94A3B8", strokeWidth: 1, strokeDasharray: "3 3" }}
+                    content={({ active, payload }) => {
+                      if (!active || !payload || !payload.length) return null;
+                      const pt = payload[0]?.payload;
+                      if (!pt) return null;
+                      return (
+                        <div style={{
+                          background: "#0F172A",
+                          color: "#FFFFFF",
+                          padding: "11px 14px",
+                          borderRadius: 8,
+                          border: "1px solid #334155",
+                          boxShadow: "0 8px 24px rgba(15, 23, 42, 0.28)",
+                          minWidth: 230,
+                          fontFamily: tokens.fontBody,
+                        }}>
+                          <div style={{ fontSize: 11, color: "#94A3B8", fontWeight: 600, marginBottom: 8, borderBottom: "1px solid rgba(255,255,255,0.1)", paddingBottom: 5 }}>
+                            Día {pt.dia} · {formatDateShort(pt.fecha)}
+                          </div>
+                          <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                            {payload.map((entry) => {
+                              const val = Number(entry.value || 0);
+                              return (
+                                <div key={entry.dataKey} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 14 }}>
+                                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#E2E8F0" }}>
+                                    <span style={{ width: 8, height: 2.5, background: entry.color || "#fff", borderRadius: 2 }} />
+                                    {entry.name}
+                                  </span>
+                                  <span style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, color: val < 0 ? "#FCA5A5" : "#F8FAFC" }}>
+                                    {val < 0 ? "-" : ""}{simbolo} {fmt(Math.abs(val))}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {chartMode90D === "saldo" && (
+                            <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.1)", display: "flex", justifyContent: "space-between", gap: 12, fontSize: 11, color: "#94A3B8" }}>
+                              <span>Ing: <strong style={{ color: "#86EFAC", fontFamily: tokens.fontMono }}>{simbolo} {fmt(pt.ingresos)}</strong></span>
+                              <span>Egr: <strong style={{ color: "#FCA5A5", fontFamily: tokens.fontMono }}>{simbolo} {fmt(pt.egresos)}</strong></span>
+                            </div>
+                          )}
+                          {chartMode90D === "flujos" && (
+                            <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid rgba(255,255,255,0.1)", display: "flex", justifyContent: "space-between", gap: 12, fontSize: 11, color: "#94A3B8" }}>
+                              <span>Saldo acum.:</span>
+                              <strong style={{ color: pt.saldo < 0 ? "#FCA5A5" : "#86EFAC", fontFamily: tokens.fontMono }}>
+                                {pt.saldo < 0 ? "-" : ""}{simbolo} {fmt(Math.abs(pt.saldo))}
+                              </strong>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }}
                   />
-                  <Legend wrapperStyle={{ fontSize: 12 }} />
-                  <ReferenceLine y={0} stroke={tokens.ink} strokeDasharray="4 4" />
-                  {tab90D === "consolidado" ? (
+                  <Legend wrapperStyle={{ fontSize: 12, paddingTop: 6 }} iconType="plainline" />
+                  <ReferenceLine y={0} stroke="#64748B" strokeDasharray="4 4" strokeWidth={1.2} />
+
+                  {chartMode90D === "saldo" && (
+                    tab90D === "consolidado" ? (
+                      <>
+                        <Area
+                          type="monotone"
+                          dataKey="consSaldo"
+                          name="Saldo Consolidado Grupo"
+                          stroke={tokens.ink}
+                          strokeWidth={2.6}
+                          fill="url(#splitSaldo90DFill)"
+                          dot={false}
+                          activeDot={{ r: 4.5, fill: tokens.ink, stroke: "#fff", strokeWidth: 2 }}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey="linkSaldo"
+                          name="Cash Link"
+                          stroke="#64748B"
+                          strokeWidth={1.8}
+                          strokeDasharray="5 3"
+                          dot={false}
+                          activeDot={{ r: 3.5 }}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey="proySaldo"
+                          name="Cash Proyectos"
+                          stroke={tokens.gold}
+                          strokeWidth={2}
+                          dot={false}
+                          activeDot={{ r: 4 }}
+                        />
+                      </>
+                    ) : (
+                      <Area
+                        type="monotone"
+                        dataKey="saldo"
+                        name={`Saldo ${active90DEntity?.nombre || ""}`}
+                        stroke={tokens.ink}
+                        strokeWidth={2.5}
+                        fill="url(#splitSaldo90DFill)"
+                        dot={false}
+                        activeDot={{ r: 4.5, fill: tokens.ink, stroke: "#fff", strokeWidth: 2 }}
+                      />
+                    )
+                  )}
+
+                  {chartMode90D === "saldo" && chartMeta90D.breakPoint && (
+                    <ReferenceDot
+                      x={chartMeta90D.breakPoint.label}
+                      y={tab90D === "consolidado" ? chartMeta90D.breakPoint.consSaldo : chartMeta90D.breakPoint.saldo}
+                      r={5}
+                      fill={tokens.negative}
+                      stroke="#FFFFFF"
+                      strokeWidth={2}
+                    />
+                  )}
+
+                  {chartMode90D === "flujos" && (
                     <>
-                      <Bar dataKey="ingresos" name="Ingresos Consolidado" fill={tokens.positive} radius={[3, 3, 0, 0]} maxBarSize={22} />
-                      <Bar dataKey="egresos" name="Egresos Consolidado" fill={tokens.negative} radius={[3, 3, 0, 0]} maxBarSize={22} />
-                      <Line type="monotone" dataKey="linkSaldo" name="Saldo Cash Link" stroke="#64748B" strokeWidth={2} dot={false} />
-                      <Line type="monotone" dataKey="proySaldo" name="Saldo Cash Proyectos" stroke={tokens.gold} strokeWidth={2.2} dot={false} />
-                      <Line type="monotone" dataKey="consSaldo" name="Saldo Consolidado Grupo" stroke={tokens.ink} strokeWidth={2.6} dot={escala90D === "mensual"} />
+                      <Area
+                        type="monotone"
+                        dataKey="ingresos"
+                        name="Ingresos Diarios"
+                        stroke={tokens.positive}
+                        strokeWidth={2.2}
+                        fill="url(#ingresosLineFill)"
+                        dot={false}
+                        activeDot={{ r: 4, fill: tokens.positive }}
+                      />
+                      <Area
+                        type="monotone"
+                        dataKey="egresos"
+                        name="Egresos Diarios"
+                        stroke={tokens.negative}
+                        strokeWidth={2.2}
+                        fill="url(#egresosLineFill)"
+                        dot={false}
+                        activeDot={{ r: 4, fill: tokens.negative }}
+                      />
                     </>
-                  ) : (
+                  )}
+
+                  {chartMode90D === "comparativa" && (
                     <>
-                      <Bar dataKey="ingresos" name="Ingresos" fill={tokens.positive} radius={[3, 3, 0, 0]} maxBarSize={26} />
-                      <Bar dataKey="egresos" name="Egresos" fill={tokens.negative} radius={[3, 3, 0, 0]} maxBarSize={26} />
-                      <Line type="monotone" dataKey="saldo" name="Saldo Acumulado" stroke={tokens.ink} strokeWidth={2.4} dot={escala90D === "mensual"} />
+                      <Line type="monotone" dataKey="consSaldo" name="Consolidado Grupo" stroke={tokens.ink} strokeWidth={2.6} dot={false} activeDot={{ r: 4 }} />
+                      <Line type="monotone" dataKey="linkSaldo" name="Cash Link" stroke="#64748B" strokeWidth={1.9} dot={false} activeDot={{ r: 3.5 }} />
+                      <Line type="monotone" dataKey="blvSaldo" name="Boulevard" stroke="#B8862A" strokeWidth={1.9} dot={false} activeDot={{ r: 3.5 }} />
+                      <Line type="monotone" dataKey="nqnSaldo" name="Neuquén" stroke="#0E7C66" strokeWidth={1.9} dot={false} activeDot={{ r: 3.5 }} />
+                      <Line type="monotone" dataKey="t300Saldo" name="#300 T3-T4" stroke="#3B82F6" strokeWidth={1.9} dot={false} activeDot={{ r: 3.5 }} />
                     </>
                   )}
                 </ComposedChart>
               </ResponsiveContainer>
+            </div>
+
+            {/* Franja de exposición del gráfico (lectura rápida del período visible) */}
+            <div style={{
+              paddingTop: 12,
+              borderTop: `1px solid ${tokens.rule}`,
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))",
+              gap: 12,
+              fontSize: 12,
+            }}>
+              <div>
+                <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", color: tokens.textMuted, letterSpacing: "0.4px" }}>
+                  Apertura ({formatDateShort(chartMeta90D.firstFecha)})
+                </div>
+                <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, fontSize: 13.5, color: chartMeta90D.apertura < 0 ? tokens.negative : tokens.ink, marginTop: 2 }}>
+                  {chartMeta90D.apertura < 0 ? "-" : ""}{simbolo} {fmt(Math.abs(chartMeta90D.apertura))}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", color: tokens.textMuted, letterSpacing: "0.4px" }}>
+                  Día de Quiebre (Tramo)
+                </div>
+                <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, fontSize: 13.5, color: chartMeta90D.breakPoint ? tokens.negative : tokens.positive, marginTop: 2 }}>
+                  {chartMeta90D.breakPoint
+                    ? `${formatDateShort(chartMeta90D.breakPoint.fecha)} · -${simbolo} ${fmt(Math.abs(tab90D === "consolidado" ? chartMeta90D.breakPoint.consSaldo : chartMeta90D.breakPoint.saldo))}`
+                    : "Sin quiebre en tramo"}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", color: tokens.textMuted, letterSpacing: "0.4px" }}>
+                  Piso / Valle del Tramo
+                </div>
+                <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, fontSize: 13.5, color: chartMeta90D.minPoint && (tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : chartMeta90D.minPoint.saldo) < 0 ? tokens.negative : tokens.positive, marginTop: 2 }}>
+                  {chartMeta90D.minPoint
+                    ? `${(tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : chartMeta90D.minPoint.saldo) < 0 ? "-" : ""}${simbolo} ${fmt(Math.abs(tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : chartMeta90D.minPoint.saldo))} (${chartMeta90D.minPoint.label})`
+                    : `${simbolo} 0`}
+                </div>
+              </div>
+              <div>
+                <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", color: tokens.textMuted, letterSpacing: "0.4px" }}>
+                  Cierre ({formatDateShort(chartMeta90D.lastFecha)})
+                </div>
+                <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, fontSize: 13.5, color: chartMeta90D.cierre < 0 ? tokens.negative : tokens.positive, marginTop: 2 }}>
+                  {chartMeta90D.cierre < 0 ? "-" : ""}{simbolo} {fmt(Math.abs(chartMeta90D.cierre))}
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1297,10 +1601,15 @@ export default function CashflowPorProyectoTab({
               </div>
 
               <div style={{ background: tokens.surface, border: `1px solid ${tokens.rule}`, borderRadius: 10, padding: "18px 20px" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-                  <h3 style={{ margin: 0, fontFamily: tokens.fontDisplay, fontSize: 16, fontWeight: 600, color: tokens.ink }}>
-                    Curva Anual Comparativa por Proyecto ({moneda})
-                  </h3>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, flexWrap: "wrap", gap: 8 }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontFamily: tokens.fontDisplay, fontSize: 16.5, fontWeight: 600, color: tokens.ink }}>
+                      Curva Anual Comparativa por Proyecto ({moneda})
+                    </h3>
+                    <div style={{ fontSize: 12, color: tokens.textMuted, marginTop: 2 }}>
+                      Evolución mensual de saldo acumulado proyectado por unidad
+                    </div>
+                  </div>
                   <button
                     type="button"
                     onClick={handleResetProjectOrAll}
@@ -1310,20 +1619,52 @@ export default function CashflowPorProyectoTab({
                     Restaurar Base
                   </button>
                 </div>
-                <div style={{ width: "100%", height: 290 }}>
+                <div style={{ width: "100%", height: 320 }}>
                   <ResponsiveContainer width="100%" height="100%">
-                    <ComposedChart data={carteraConsolidada} margin={{ top: 10, right: 16, left: 10, bottom: 5 }}>
-                      <CartesianGrid strokeDasharray="3 3" stroke="#E5E8E1" />
-                      <XAxis dataKey="label" tick={{ fontSize: 11, fill: tokens.textMuted }} />
-                      <YAxis tick={{ fontSize: 11, fill: tokens.textMuted }} tickFormatter={(v) => (Math.abs(v) >= 1e9 ? `${(v / 1e9).toFixed(1)}B` : Math.abs(v) >= 1e6 ? `${(v / 1e6).toFixed(0)}M` : v)} />
-                      <Tooltip formatter={(value, name) => [`${simbolo} ${fmt(value)}`, name]} />
-                      <Legend wrapperStyle={{ fontSize: 12 }} />
-                      <ReferenceLine y={0} stroke={tokens.ink} strokeDasharray="4 4" />
-                      <Line type="monotone" dataKey="grupoLinkSaldo" name="Grupo Link" stroke="#0E1524" strokeWidth={2.5} dot={false} />
-                      <Line type="monotone" dataKey="neuquenSaldo" name="Neuquén" stroke="#0E7C66" strokeWidth={2} dot={false} />
-                      <Line type="monotone" dataKey="boulevardSaldo" name="Boulevard" stroke="#B8862A" strokeWidth={2} dot={false} />
-                      <Line type="monotone" dataKey="t3Saldo" name="#300 - T3 + AM" stroke="#3B82F6" strokeWidth={2} dot={false} />
-                      <Line type="monotone" dataKey="t4Saldo" name="#300 - T4 + AM" stroke="#6366F1" strokeWidth={2} dot={false} />
+                    <ComposedChart data={carteraConsolidada} margin={{ top: 12, right: 18, left: 4, bottom: 5 }}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#EAECE7" />
+                      <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: tokens.textMuted, fontFamily: tokens.fontMono }} dy={6} />
+                      <YAxis
+                        axisLine={false}
+                        tickLine={false}
+                        width={72}
+                        tick={{ fontSize: 11, fill: tokens.textMuted, fontFamily: tokens.fontMono }}
+                        tickFormatter={(v) => (Math.abs(v) >= 1e9 ? `${simbolo}${(v / 1e9).toFixed(1)}B` : Math.abs(v) >= 1e6 ? `${simbolo}${(v / 1e6).toFixed(0)}M` : `${simbolo}${v}`)}
+                      />
+                      <Tooltip
+                        cursor={{ stroke: "#94A3B8", strokeWidth: 1, strokeDasharray: "3 3" }}
+                        content={({ active, payload, label }) => {
+                          if (!active || !payload || !payload.length) return null;
+                          return (
+                            <div style={{ background: "#0F172A", color: "#fff", padding: "10px 14px", borderRadius: 8, border: "1px solid #334155", boxShadow: "0 8px 24px rgba(15,23,42,0.28)", minWidth: 210 }}>
+                              <div style={{ fontSize: 11, color: "#94A3B8", fontWeight: 600, marginBottom: 6, borderBottom: "1px solid rgba(255,255,255,0.1)", paddingBottom: 4 }}>{label}</div>
+                              <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                                {payload.map((entry) => {
+                                  const val = Number(entry.value || 0);
+                                  return (
+                                    <div key={entry.dataKey} style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+                                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "#E2E8F0" }}>
+                                        <span style={{ width: 8, height: 2.5, background: entry.color || "#fff", borderRadius: 2 }} />
+                                        {entry.name}
+                                      </span>
+                                      <span style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, color: val < 0 ? "#FCA5A5" : "#F8FAFC" }}>
+                                        {val < 0 ? "-" : ""}{simbolo} {fmt(Math.abs(val))}
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        }}
+                      />
+                      <Legend wrapperStyle={{ fontSize: 12, paddingTop: 6 }} iconType="plainline" />
+                      <ReferenceLine y={0} stroke="#64748B" strokeDasharray="4 4" strokeWidth={1.2} />
+                      <Line type="monotone" dataKey="grupoLinkSaldo" name="Grupo Link" stroke="#0E1524" strokeWidth={2.5} dot={false} activeDot={{ r: 4 }} />
+                      <Line type="monotone" dataKey="neuquenSaldo" name="Neuquén" stroke="#0E7C66" strokeWidth={2} dot={false} activeDot={{ r: 3.5 }} />
+                      <Line type="monotone" dataKey="boulevardSaldo" name="Boulevard" stroke="#B8862A" strokeWidth={2} dot={false} activeDot={{ r: 3.5 }} />
+                      <Line type="monotone" dataKey="t3Saldo" name="#300 - T3 + AM" stroke="#3B82F6" strokeWidth={2} dot={false} activeDot={{ r: 3.5 }} />
+                      <Line type="monotone" dataKey="t4Saldo" name="#300 - T4 + AM" stroke="#6366F1" strokeWidth={2} dot={false} activeDot={{ r: 3.5 }} />
                     </ComposedChart>
                   </ResponsiveContainer>
                 </div>
