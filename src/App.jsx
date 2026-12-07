@@ -29,6 +29,7 @@ import CashflowPorProyectoTab from "./CashflowPorProyectoTab";
 import { CASHFLOW_PROYECTOS_STORAGE_ID } from "./cashflowProyectosData";
 import {
   CASHFLOW_90D_STORAGE_ID,
+  CASHFLOW_90D_DEFAULT_TC,
   DIAS_90D,
   buildDefault90DData,
   calcular90DEntity,
@@ -56,6 +57,7 @@ import {
   appendMovementRowToSheet,
   updateMovementRowInSheet,
   deleteMovementRowInSheet,
+  sync90DDataFromGoogleSheet,
 } from "./googleSheetsSync";
 import {
   GoogleSheetsConnector,
@@ -897,13 +899,23 @@ export default function App() {
     await supabase.from("cashflow_plan").upsert({ id: CASHFLOW_90D_STORAGE_ID, data: next90D });
   }, []);
 
-  const syncCashLink90DToMain = useCallback(async (data90d, tcVal = 1680) => {
-    const linkEnt = data90d?.cash_link || buildDefault90DData().cash_link;
+  const syncCashLink90DToMain = useCallback(async (data90d, tcVal = CASHFLOW_90D_DEFAULT_TC) => {
+    const fallback90D = buildDefault90DData();
+    const linkEnt = data90d?.cash_link || fallback90D.cash_link;
+    const activeDias = Array.isArray(data90d?.dias) && data90d.dias.length > 0 ? data90d.dias : DIAS_90D;
+    const firstDate = activeDias[0]?.fecha || data90d?.fechaCorte || "2026-12-03";
+    const resolvedTc = Number(tcVal || data90d?.tcRef || CASHFLOW_90D_DEFAULT_TC);
+
     const ingKeyMap = {
       ingresos_sigma: "otrosIngresos",
       posibles_ventas: "posiblesVentas",
       cobranzas_cuotas: "cobranzasCuotas",
       otros: "otrosIngresos",
+      otros_ingresos: "otrosIngresos",
+      cupos_neuquen: "cuposNeuquen",
+      cupos_boulevard: "cuposBoulevard",
+      cupo_duo: "cupoDuo",
+      cupos_300: "cupos300",
     };
     const egKeyMap = {
       socios: "socios",
@@ -919,20 +931,21 @@ export default function App() {
       mensuales: "mensuales",
       renta_anticipada: "rentaAnticipada",
       baja_clientes: "bajaClientes",
-      cupos_link: "cuposLink",
+      terreno_neuquen: "terrenoNeuquen",
+      cupos_link: "custom_cupos_link",
       colonia: "colonia",
       pagos_del_dia: "pagosDia",
-      otros: "otrosEgresos",
+      otros: "otros",
       rrhh: "rrhh",
       mkt: "mkt",
-      tdys_et: "tdysEt",
+      tdys_et: "tdys",
       cx: "cx",
       post_venta: "postVenta",
       contratistas: "contratistas",
       proveedores: "proveedores",
     };
 
-    const newWeeks = DIAS_90D.map((d) => {
+    const newWeeks = activeDias.map((d) => {
       const income = {};
       const expense = {};
       (linkEnt.ingresos || []).forEach((r) => {
@@ -959,30 +972,41 @@ export default function App() {
     });
 
     await supabase.from("cashflow_weeks").delete().neq("id", "never_match_row");
-    await supabase.from("cashflow_weeks").upsert(newWeeks);
-    await supabase.from("cashflow_settings").upsert([
+    for (let i = 0; i < newWeeks.length; i += 30) {
+      await supabase.from("cashflow_weeks").upsert(newWeeks.slice(i, i + 30));
+    }
+
+    const settingsUpserts = [
       {
-        id: "arqueo_2026-12-03",
-        fecha_corte: "2026-12-03",
+        id: `arqueo_${firstDate}`,
+        fecha_corte: firstDate,
         saldo_efectivo: 0,
-        saldo_banco: Number(linkEnt.saldoInicial || 245816011),
-        tipo_cambio: Number(tcVal || 1680),
+        saldo_banco: Number(linkEnt.saldoInicial || 0),
+        tipo_cambio: resolvedTc,
       },
       {
-        id: "arqueo_2026-12-04",
-        fecha_corte: "2026-12-04",
-        saldo_efectivo: 0,
-        saldo_banco: Number(linkEnt.ajustesSaldo?.["2026-12-04"] || 140967933),
-        tipo_cambio: Number(tcVal || 1680),
-      },
-      {
-        id: "tc_2026-12-03",
-        fecha_corte: "2026-12-03",
-        saldo_efectivo: Number(tcVal || 1680),
+        id: `tc_${firstDate}`,
+        fecha_corte: firstDate,
+        saldo_efectivo: resolvedTc,
         saldo_banco: 0,
-        tipo_cambio: Number(tcVal || 1680),
+        tipo_cambio: resolvedTc,
       },
-    ]);
+    ];
+
+    Object.entries(linkEnt.ajustesSaldo || {}).forEach(([adjFecha, adjVal]) => {
+      if (adjFecha && adjFecha !== firstDate) {
+        settingsUpserts.push({
+          id: `arqueo_${adjFecha}`,
+          fecha_corte: adjFecha,
+          saldo_efectivo: 0,
+          saldo_banco: Number(adjVal || 0),
+          tipo_cambio: resolvedTc,
+        });
+      }
+    });
+
+    await supabase.from("cashflow_settings").delete().like("id", "arqueo_%");
+    await supabase.from("cashflow_settings").upsert(settingsUpserts);
     await fetchData();
   }, []);
 
@@ -1227,6 +1251,46 @@ export default function App() {
     setSheetMovements([]);
     autoSyncAttemptedRef.current = false;
   };
+
+  const sync90DFromGoogleSheet = useCallback(async (current90d = null, { interactiveAuth = true } = {}) => {
+    if (!sheetConfig?.spreadsheetId) {
+      throw new Error("No hay una planilla de Google Sheets vinculada en Configuración.");
+    }
+    let token = googleAccessToken;
+    if (!token) {
+      if (!interactiveAuth) {
+        const err = new Error("Iniciá sesión con Google para leer los datos del Sheet.");
+        err.code = "NO_TOKEN";
+        throw err;
+      }
+      const authRes = await googleSignIn();
+      if (authRes?.accessToken) {
+        setGoogleUser(authRes.user);
+        setGoogleAccessToken(authRes.accessToken);
+        token = authRes.accessToken;
+      } else {
+        throw new Error("Se requiere iniciar sesión con Google para actualizar desde el Sheet.");
+      }
+    }
+    try {
+      const res = await sync90DDataFromGoogleSheet({
+        accessToken: token,
+        sheetConfig,
+        current90DData: current90d || saved90DData || buildDefault90DData(),
+        extraIncomeCats: sheetCatsRef.current.income,
+        extraExpenseCats: sheetCatsRef.current.expense,
+      });
+      await guardar90DData(res.next90DData);
+      const updatedCfg = { ...sheetConfig, lastSyncAt: new Date().toISOString() };
+      await handleSaveSheetConfig(updatedCfg);
+      return res;
+    } catch (err) {
+      if (err?.code === "AUTH_EXPIRED") {
+        setGoogleAccessToken(null);
+      }
+      throw err;
+    }
+  }, [googleAccessToken, sheetConfig, saved90DData, guardar90DData, handleSaveSheetConfig]);
 
   useEffect(() => {
     if (
@@ -2272,15 +2336,18 @@ export default function App() {
     const active = (saved90DData && saved90DData.cash_link && saved90DData.boulevard && saved90DData.neuquen && saved90DData["300_t3_t4"])
       ? saved90DData
       : buildDefault90DData();
-    const proys = merge90DEntities("proyectos", "Cash Proyectos", [active.boulevard, active.neuquen, active["300_t3_t4"]]);
-    const cons = merge90DEntities("consolidado", "Consolidado Grupo", [active.cash_link, proys]);
+    const activeDias = Array.isArray(active.dias) && active.dias.length > 0 ? active.dias : DIAS_90D;
+    const proys = merge90DEntities("proyectos", "Cash Proyectos", [active.boulevard, active.neuquen, active["300_t3_t4"]], activeDias);
+    const cons = merge90DEntities("consolidado", "Consolidado Grupo", [active.cash_link, proys], activeDias);
     return {
-      cash_link: calcular90DEntity(active.cash_link),
-      boulevard: calcular90DEntity(active.boulevard),
-      neuquen: calcular90DEntity(active.neuquen),
-      "300_t3_t4": calcular90DEntity(active["300_t3_t4"]),
-      proyectos: calcular90DEntity(proys),
-      consolidado: calcular90DEntity(cons),
+      fechaCorte: active.fechaCorte || activeDias[0]?.fecha || "2026-12-03",
+      tcRef: Number(active.tcRef || CASHFLOW_90D_DEFAULT_TC),
+      cash_link: calcular90DEntity(active.cash_link, activeDias),
+      boulevard: calcular90DEntity(active.boulevard, activeDias),
+      neuquen: calcular90DEntity(active.neuquen, activeDias),
+      "300_t3_t4": calcular90DEntity(active["300_t3_t4"], activeDias),
+      proyectos: calcular90DEntity(proys, activeDias),
+      consolidado: calcular90DEntity(cons, activeDias),
     };
   }, [saved90DData]);
 
@@ -2533,6 +2600,11 @@ export default function App() {
             saved90DData={saved90DData}
             onSave90DData={guardar90DData}
             onSyncLink90DToMain={syncCashLink90DToMain}
+            sheetConfig={sheetConfig}
+            hasGoogleSession={Boolean(googleAccessToken)}
+            isGoogleLoggingIn={isGoogleLoggingIn}
+            onSync90DFromSheet={sync90DFromGoogleSheet}
+            onIrAConfig={() => setTab("configuracion")}
           />
         )}
 
@@ -4440,7 +4512,7 @@ function ResumenTab({
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
             <div>
               <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.6px", color: tokens.gold }}>
-                Proyección 90 Días · Corte 03/12/2026 (TC $1.680)
+                Proyección 90 Días · Corte {formatDate(consolidado90DSummary.fechaCorte || "2026-12-03")} (TC ${fmt(consolidado90DSummary.tcRef || 1680)})
               </div>
               <h3 style={{ margin: "2px 0 0", fontFamily: tokens.fontDisplay, fontSize: 18, fontWeight: 600, color: tokens.ink }}>
                 Consolidado Grupo (Cash Link + Proyectos)

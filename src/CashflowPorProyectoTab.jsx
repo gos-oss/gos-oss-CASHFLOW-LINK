@@ -7,15 +7,15 @@ import {
 import {
   Download, RotateCcw, Plus, Trash2, ChevronDown, ChevronRight,
   RefreshCw, Wand2, Layers, Building2, Check, SlidersHorizontal,
-  CalendarRange, CalendarDays
+  CalendarRange, CalendarDays, FileSpreadsheet
 } from "lucide-react";
 import { tokens } from "./tokens";
 import {
   DIAS_90D,
-  MESES_90D,
   ENTIDADES_90D_META,
   CASHFLOW_90D_DEFAULT_TC,
   buildDefault90DData,
+  extractMesesFromDias,
   calcular90DEntity,
   merge90DEntities,
 } from "./cashflow90dData";
@@ -55,6 +55,11 @@ export default function CashflowPorProyectoTab({
   saved90DData = null,
   onSave90DData,
   onSyncLink90DToMain,
+  sheetConfig = null,
+  hasGoogleSession = false,
+  isGoogleLoggingIn = false,
+  onSync90DFromSheet = null,
+  onIrAConfig = null,
 }) {
   const tcSistema = useMemo(() => {
     if (Array.isArray(tcList) && tcList.length > 0) {
@@ -77,15 +82,15 @@ export default function CashflowPorProyectoTab({
   // MODO PRINCIPAL: "panel_90d" (Datos reales corte 03/12/2026) | "anual" (Proyección Presupuestaria 2027–2029)
   const [modoDashboard, setModoDashboard] = useState("panel_90d");
   const [moneda, setMoneda] = useState("ARS"); // "ARS" | "USD"
-  const [tcCustom, setTcCustom] = useState(CASHFLOW_90D_DEFAULT_TC);
+  const [tcCustom, setTcCustom] = useState(() => Number(saved90DData?.tcRef || CASHFLOW_90D_DEFAULT_TC));
   const [toast, setToast] = useState("");
 
   const showToast = (msg) => {
     setToast(msg);
-    setTimeout(() => setToast(""), 3200);
+    setTimeout(() => setToast(""), 3600);
   };
 
-  // ================= ESTADO PANEL 90D (03/12/2026 - 03/03/2027) =================
+  // ================= ESTADO PANEL 90D =================
   const [data90D, setData90D] = useState(() => {
     if (saved90DData && saved90DData.cash_link && saved90DData.boulevard && saved90DData.neuquen && saved90DData["300_t3_t4"]) {
       return saved90DData;
@@ -96,14 +101,17 @@ export default function CashflowPorProyectoTab({
   useEffect(() => {
     if (saved90DData && saved90DData.cash_link && saved90DData.boulevard && saved90DData.neuquen && saved90DData["300_t3_t4"]) {
       setData90D(saved90DData);
+      if (saved90DData.tcRef && Number(saved90DData.tcRef) > 0) {
+        setTcCustom(Number(saved90DData.tcRef));
+      }
     }
   }, [saved90DData]);
 
   const [tab90D, setTab90D] = useState("consolidado"); // "consolidado" | "cash_link" | "proyectos" | "boulevard" | "neuquen" | "300_t3_t4"
   const [escala90D, setEscala90D] = useState("mensual"); // "mensual" | "diaria" (para la planilla matricial)
-  const [mesFiltro90D, setMesFiltro90D] = useState("TODOS"); // "TODOS" | "2026-12" | "2027-01" | "2027-02" | "2027-03"
+  const [mesFiltro90D, setMesFiltro90D] = useState("TODOS"); // "TODOS" | mes id
   const [chartMode90D, setChartMode90D] = useState("saldo"); // "saldo" | "flujos" | "comparativa"
-  const [chartMes90D, setChartMes90D] = useState("TODOS"); // "TODOS" | "2026-12" | "2027-01" | "2027-02" | "2027-03"
+  const [chartMes90D, setChartMes90D] = useState("TODOS"); // "TODOS" | mes id
   const [openSections90D, setOpenSections90D] = useState({
     link: true,
     proyectos: true,
@@ -113,6 +121,8 @@ export default function CashflowPorProyectoTab({
   });
   const [editing90DCell, setEditing90DCell] = useState(null); // { entId, section, rowId, fecha, value } | { entId, field: "saldoInicial", value }
   const [syncingMain, setSyncingMain] = useState(false);
+  const [sheetSyncBusy, setSheetSyncBusy] = useState(false);
+  const [sheetSyncError, setSheetSyncError] = useState("");
 
   // ================= ESTADO PROYECCIÓN ANUAL 2027–2029 =================
   const [horizonteId, setHorizonteId] = useState("2027");
@@ -168,36 +178,43 @@ export default function CashflowPorProyectoTab({
   };
 
   // ================= CÁLCULOS PANEL 90D EN TIEMPO REAL =================
+  const activeDias90D = useMemo(() => {
+    return Array.isArray(data90D?.dias) && data90D.dias.length > 0 ? data90D.dias : DIAS_90D;
+  }, [data90D?.dias]);
+
+  const activeMeses90D = useMemo(() => extractMesesFromDias(activeDias90D), [activeDias90D]);
+
   const cashProyectos90D = useMemo(() => {
     return merge90DEntities("proyectos", "Cash Proyectos (Boulevard + Neuquén + #300 T3-T4)", [
       data90D.boulevard,
       data90D.neuquen,
       data90D["300_t3_t4"],
-    ]);
-  }, [data90D]);
+    ], activeDias90D);
+  }, [data90D, activeDias90D]);
 
   const consolidadoGrupo90D = useMemo(() => {
     return merge90DEntities("consolidado", "Consolidado Grupo (Link + Proyectos)", [
       data90D.cash_link,
       cashProyectos90D,
-    ]);
-  }, [data90D.cash_link, cashProyectos90D]);
+    ], activeDias90D);
+  }, [data90D.cash_link, cashProyectos90D, activeDias90D]);
 
   const calcs90D = useMemo(() => {
     return {
-      cash_link: calcular90DEntity(data90D.cash_link),
-      boulevard: calcular90DEntity(data90D.boulevard),
-      neuquen: calcular90DEntity(data90D.neuquen),
-      "300_t3_t4": calcular90DEntity(data90D["300_t3_t4"]),
-      proyectos: calcular90DEntity(cashProyectos90D),
-      consolidado: calcular90DEntity(consolidadoGrupo90D),
+      cash_link: calcular90DEntity(data90D.cash_link, activeDias90D),
+      boulevard: calcular90DEntity(data90D.boulevard, activeDias90D),
+      neuquen: calcular90DEntity(data90D.neuquen, activeDias90D),
+      "300_t3_t4": calcular90DEntity(data90D["300_t3_t4"], activeDias90D),
+      proyectos: calcular90DEntity(cashProyectos90D, activeDias90D),
+      consolidado: calcular90DEntity(consolidadoGrupo90D, activeDias90D),
     };
-  }, [data90D, cashProyectos90D, consolidadoGrupo90D]);
+  }, [data90D, cashProyectos90D, consolidadoGrupo90D, activeDias90D]);
 
   const diasVisibles90D = useMemo(() => {
-    if (mesFiltro90D === "TODOS") return DIAS_90D;
-    return DIAS_90D.filter((d) => d.mes === mesFiltro90D);
-  }, [mesFiltro90D]);
+    if (mesFiltro90D === "TODOS") return activeDias90D;
+    const filtered = activeDias90D.filter((d) => d.mes === mesFiltro90D);
+    return filtered.length > 0 ? filtered : activeDias90D;
+  }, [mesFiltro90D, activeDias90D]);
 
   const active90DEntity = useMemo(() => {
     if (tab90D === "consolidado") return consolidadoGrupo90D;
@@ -257,15 +274,70 @@ export default function CashflowPorProyectoTab({
   const handleReset90D = () => {
     const fresh = buildDefault90DData();
     persist90D(fresh);
+    setTcCustom(CASHFLOW_90D_DEFAULT_TC);
+    setSheetSyncError("");
     showToast("Panel 90D restaurado con los valores oficiales al 03/12/2026");
+  };
+
+  const handlePull90DFromSheet = async () => {
+    if (!sheetConfig?.spreadsheetId) {
+      if (typeof onIrAConfig === "function") onIrAConfig();
+      else showToast("Configurá primero tu Google Sheet en Configuración");
+      return;
+    }
+    if (typeof onSync90DFromSheet !== "function") return;
+    setSheetSyncBusy(true);
+    setSheetSyncError("");
+    try {
+      const res = await onSync90DFromSheet(data90D, { interactiveAuth: true });
+      if (res?.next90DData) {
+        setData90D(res.next90DData);
+      }
+      if (res?.detectedTC) {
+        setTcCustom(Number(res.detectedTC));
+      }
+      showToast(`Panel 90D actualizado desde Google Sheets (${res?.sourceSummary || "Link & Proyectos"})`);
+    } catch (err) {
+      const msg = err?.message || "No se pudo actualizar desde Google Sheets.";
+      setSheetSyncError(msg);
+      showToast(msg);
+    } finally {
+      setSheetSyncBusy(false);
+    }
   };
 
   const handleSyncToMainClick = async () => {
     if (typeof onSyncLink90DToMain !== "function") return;
     setSyncingMain(true);
+    setSheetSyncError("");
     try {
-      await onSyncLink90DToMain(data90D, tc);
-      showToast("Cash Link 90D y TC $1.680 sincronizados con Resumen y Movimientos");
+      let latestData = data90D;
+      let latestTc = tc;
+      let fromSheet = false;
+
+      if (sheetConfig?.spreadsheetId && typeof onSync90DFromSheet === "function") {
+        const res = await onSync90DFromSheet(data90D, { interactiveAuth: true });
+        if (res?.next90DData) {
+          latestData = res.next90DData;
+          setData90D(res.next90DData);
+        }
+        if (res?.detectedTC) {
+          latestTc = Number(res.detectedTC);
+          setTcCustom(latestTc);
+        }
+        fromSheet = true;
+      }
+
+      await onSyncLink90DToMain(latestData, latestTc);
+      showToast(
+        fromSheet
+          ? `Actualizado desde Google Sheet y aplicado a Resumen (TC $${fmt(latestTc)})`
+          : `Cash Link 90D local y TC $${fmt(latestTc)} aplicados a Resumen y Movimientos`
+      );
+    } catch (err) {
+      const msg = err?.message || "No se pudo actualizar desde Google Sheets.";
+      setSheetSyncError(msg);
+      showToast(msg);
     } finally {
       setSyncingMain(false);
     }
@@ -301,7 +373,7 @@ export default function CashflowPorProyectoTab({
       const rows = [];
       const pushLine = (rubro, getter, totalVal) => {
         const r = { Concepto: rubro };
-        DIAS_90D.forEach((d, idx) => {
+        activeDias90D.forEach((d, idx) => {
           r[d.fecha] = Math.round(Number(getter(d.fecha, idx) || 0) / divisor);
         });
         r.TOTAL_90D = Math.round(Number(totalVal || 0) / divisor);
@@ -309,12 +381,12 @@ export default function CashflowPorProyectoTab({
       };
       pushLine("Saldo Inicial", (_, idx) => calc.serieDiaria[idx]?.apertura || 0, calc.saldoInicialTotal);
       ent.ingresos.forEach((row) => {
-        const tot = DIAS_90D.reduce((s, d) => s + Number(row.valores?.[d.fecha] || 0), 0);
+        const tot = activeDias90D.reduce((s, d) => s + Number(row.valores?.[d.fecha] || 0), 0);
         pushLine(`[+] ${row.label}`, (f) => row.valores?.[f] || 0, tot);
       });
       pushLine("Total Ingresos", (_, idx) => calc.serieDiaria[idx]?.ingresos || 0, calc.totalIngresos);
       ent.egresos.forEach((row) => {
-        const tot = DIAS_90D.reduce((s, d) => s + Number(row.valores?.[d.fecha] || 0), 0);
+        const tot = activeDias90D.reduce((s, d) => s + Number(row.valores?.[d.fecha] || 0), 0);
         pushLine(`[-] ${row.label}`, (f) => row.valores?.[f] || 0, tot);
       });
       pushLine("Total Egresos", (_, idx) => calc.serieDiaria[idx]?.egresos || 0, calc.totalEgresos);
@@ -611,9 +683,10 @@ export default function CashflowPorProyectoTab({
 
   // Datos diarios para el gráfico del Panel 90D (siempre refleja movimiento diario, independiente de si la tabla está agrupada por mes)
   const chartDias90D = useMemo(() => {
-    if (chartMes90D === "TODOS") return DIAS_90D;
-    return DIAS_90D.filter((d) => d.mes === chartMes90D);
-  }, [chartMes90D]);
+    if (chartMes90D === "TODOS") return activeDias90D;
+    const filtered = activeDias90D.filter((d) => d.mes === chartMes90D);
+    return filtered.length > 0 ? filtered : activeDias90D;
+  }, [chartMes90D, activeDias90D]);
 
   const chartData90D = useMemo(() => {
     return chartDias90D.map((d) => {
@@ -649,7 +722,7 @@ export default function CashflowPorProyectoTab({
     if (!chartData90D.length) {
       return { splitOffset: 0.5, minPoint: null, breakPoint: null, apertura: 0, cierre: 0 };
     }
-    const field = tab90D === "consolidado" ? "consSaldo" : "saldo";
+    const field = tab90D === "consolidado" ? "consSaldo" : tab90D === "proyectos" ? "proySaldo" : "saldo";
     let maxVal = -Infinity;
     let minVal = Infinity;
     let minPoint = chartData90D[0];
@@ -713,7 +786,7 @@ export default function CashflowPorProyectoTab({
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-end", flexWrap: "wrap", gap: 16 }}>
         <div>
           <div style={{ fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.7px", color: tokens.gold, marginBottom: 4 }}>
-            Tablero Ejecutivo · Corte 03/12/2026
+            Tablero Ejecutivo · Corte {formatDateShort(data90D?.fechaCorte || activeDias90D[0]?.fecha)}
           </div>
           <h1 style={{ margin: 0, fontFamily: tokens.fontDisplay, fontSize: 24, fontWeight: 600, color: tokens.ink }}>
             {modoDashboard === "panel_90d"
@@ -725,6 +798,13 @@ export default function CashflowPorProyectoTab({
               ? "Cualquier cambio en Cash Link, Boulevard, Neuquén o #300 T3-T4 recalcula y se refleja en tiempo real en el Consolidado Grupo."
               : "Presupuesto de equilibrio 2027 y curvas de obra 2027–2029 por emprendimiento."}
           </p>
+          {modoDashboard === "panel_90d" && sheetConfig?.spreadsheetId && (
+            <div style={{ marginTop: 4, fontSize: 11.5, color: tokens.textMuted }}>
+              Planilla vinculada: <strong style={{ color: tokens.ink }}>{sheetConfig.spreadsheetTitle || "Google Sheets"}</strong>
+              {sheetConfig.sheetName ? ` · ${sheetConfig.sheetName}` : ""}
+              {hasGoogleSession ? " · Sesión Google conectada" : " · Se solicitará acceso Google al sincronizar"}
+            </div>
+          )}
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -919,7 +999,7 @@ export default function CashflowPorProyectoTab({
                     color: escala90D === "diaria" ? "#fff" : tokens.textMuted,
                   }}
                 >
-                  Detalle 65 Días
+                  Detalle {activeDias90D.length} Días
                 </button>
               </div>
 
@@ -931,20 +1011,50 @@ export default function CashflowPorProyectoTab({
                     onChange={(e) => setMesFiltro90D(e.target.value)}
                     style={{ border: "none", background: "transparent", fontSize: 11.5, fontWeight: 600, color: tokens.ink, outline: "none", cursor: "pointer" }}
                   >
-                    <option value="TODOS">Todos (65 días)</option>
-                    {MESES_90D.map((m) => (
+                    <option value="TODOS">Todos ({activeDias90D.length} días)</option>
+                    {activeMeses90D.map((m) => (
                       <option key={m.id} value={m.id}>{m.label}</option>
                     ))}
                   </select>
                 </div>
               )}
 
+              {typeof onSync90DFromSheet === "function" && (
+                <button
+                  type="button"
+                  onClick={handlePull90DFromSheet}
+                  disabled={sheetSyncBusy || isGoogleLoggingIn || syncingMain}
+                  title={sheetConfig?.spreadsheetId ? "Leer Cash Link y Proyectos directamente desde tu Google Sheet" : "Vincular Google Sheet en Configuración"}
+                  style={{
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 5,
+                    padding: "6px 11px",
+                    background: "#FFFFFF",
+                    color: tokens.ink,
+                    border: `1px solid ${tokens.ruleStrong}`,
+                    borderRadius: 6,
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    cursor: sheetSyncBusy || isGoogleLoggingIn ? "wait" : "pointer",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  <FileSpreadsheet size={12} color="#1E7B5E" />
+                  {sheetSyncBusy
+                    ? "Leyendo Sheet..."
+                    : sheetConfig?.spreadsheetId
+                    ? "Actualizar desde Sheet"
+                    : "Vincular Google Sheet"}
+                </button>
+              )}
+
               {typeof onSyncLink90DToMain === "function" && (
                 <button
                   type="button"
                   onClick={handleSyncToMainClick}
-                  disabled={syncingMain}
-                  title="Actualiza Resumen y Movimientos Diarios con los valores de Cash Link 90D y TC $1.680"
+                  disabled={syncingMain || sheetSyncBusy}
+                  title="Toma los últimos valores del Google Sheet (si está vinculado) y actualiza Resumen y Movimientos Diarios con Cash Link y el TC"
                   style={{
                     display: "inline-flex",
                     alignItems: "center",
@@ -961,7 +1071,7 @@ export default function CashflowPorProyectoTab({
                   }}
                 >
                   <RefreshCw size={12} />
-                  {syncingMain ? "Aplicando..." : "Aplicar Link a Resumen"}
+                  {syncingMain ? "Actualizando..." : "Aplicar Link a Resumen"}
                 </button>
               )}
 
@@ -989,12 +1099,26 @@ export default function CashflowPorProyectoTab({
             </div>
           </div>
 
+          {sheetSyncError && (
+            <div style={{
+              fontSize: 12.5,
+              padding: "9px 13px",
+              borderRadius: 8,
+              background: "#FEF2F2",
+              border: "1px solid #FECACA",
+              color: "#991B1B",
+              fontWeight: 500,
+            }}>
+              {sheetSyncError}
+            </div>
+          )}
+
           {/* 4 INDICADORES CLAVE DE LA VISTA ACTIVA */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 14 }}>
             <KpiCard
               label="Saldo Inicial Total"
               value={formatVal(active90DCalc.saldoInicialTotal)}
-              sub={`Corte 03/12/2026 · Ingresos 90D: ${formatVal(active90DCalc.totalIngresos, true)}`}
+              sub={`Corte ${formatDateShort(data90D?.fechaCorte || activeDias90D[0]?.fecha)} · Ingresos 90D: ${formatVal(active90DCalc.totalIngresos, true)}`}
               color={tokens.ink}
             />
             <KpiCard
@@ -1082,11 +1206,11 @@ export default function CashflowPorProyectoTab({
                 {/* Zoom rápido por mes en el gráfico */}
                 <div style={{ display: "inline-flex", background: "#F3F4F0", borderRadius: 7, padding: 3, border: `1px solid ${tokens.rule}` }}>
                   {[
-                    { id: "TODOS", label: "65D" },
-                    { id: "2026-12", label: "Dic" },
-                    { id: "2027-01", label: "Ene" },
-                    { id: "2027-02", label: "Feb" },
-                    { id: "2027-03", label: "Mar" },
+                    { id: "TODOS", label: `${activeDias90D.length}D` },
+                    ...activeMeses90D.map((m) => ({
+                      id: m.id,
+                      label: m.label.split(" ")[0],
+                    })),
                   ].map((mz) => (
                     <button
                       key={mz.id}
@@ -1370,7 +1494,7 @@ export default function CashflowPorProyectoTab({
                 </div>
                 <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, fontSize: 13.5, color: chartMeta90D.breakPoint ? tokens.negative : tokens.positive, marginTop: 2 }}>
                   {chartMeta90D.breakPoint
-                    ? `${formatDateShort(chartMeta90D.breakPoint.fecha)} · -${simbolo} ${fmt(Math.abs(tab90D === "consolidado" ? chartMeta90D.breakPoint.consSaldo : chartMeta90D.breakPoint.saldo))}`
+                    ? `${formatDateShort(chartMeta90D.breakPoint.fecha)} · -${simbolo} ${fmt(Math.abs(tab90D === "consolidado" ? chartMeta90D.breakPoint.consSaldo : tab90D === "proyectos" ? chartMeta90D.breakPoint.proySaldo : chartMeta90D.breakPoint.saldo))}`
                     : "Sin quiebre en tramo"}
                 </div>
               </div>
@@ -1378,9 +1502,9 @@ export default function CashflowPorProyectoTab({
                 <div style={{ fontSize: 10.5, fontWeight: 700, textTransform: "uppercase", color: tokens.textMuted, letterSpacing: "0.4px" }}>
                   Piso / Valle del Tramo
                 </div>
-                <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, fontSize: 13.5, color: chartMeta90D.minPoint && (tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : chartMeta90D.minPoint.saldo) < 0 ? tokens.negative : tokens.positive, marginTop: 2 }}>
+                <div style={{ fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", fontWeight: 700, fontSize: 13.5, color: chartMeta90D.minPoint && (tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : tab90D === "proyectos" ? chartMeta90D.minPoint.proySaldo : chartMeta90D.minPoint.saldo) < 0 ? tokens.negative : tokens.positive, marginTop: 2 }}>
                   {chartMeta90D.minPoint
-                    ? `${(tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : chartMeta90D.minPoint.saldo) < 0 ? "-" : ""}${simbolo} ${fmt(Math.abs(tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : chartMeta90D.minPoint.saldo))} (${chartMeta90D.minPoint.label})`
+                    ? `${(tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : tab90D === "proyectos" ? chartMeta90D.minPoint.proySaldo : chartMeta90D.minPoint.saldo) < 0 ? "-" : ""}${simbolo} ${fmt(Math.abs(tab90D === "consolidado" ? chartMeta90D.minPoint.consSaldo : tab90D === "proyectos" ? chartMeta90D.minPoint.proySaldo : chartMeta90D.minPoint.saldo))} (${chartMeta90D.minPoint.label})`
                     : `${simbolo} 0`}
                 </div>
               </div>
@@ -1511,7 +1635,7 @@ export default function CashflowPorProyectoTab({
                         Concepto ({moneda})
                       </th>
                       {escala90D === "mensual"
-                        ? MESES_90D.map((m) => (
+                        ? activeMeses90D.map((m) => (
                             <th key={m.id} style={{ padding: "10px 12px", textAlign: "right", minWidth: 120, fontFamily: tokens.fontMono, fontSize: 11, fontWeight: 600 }}>
                               {m.label}
                             </th>
@@ -1536,6 +1660,8 @@ export default function CashflowPorProyectoTab({
                       entity={data90D.cash_link}
                       calc={calcs90D.cash_link}
                       escala={escala90D}
+                      activeDias={activeDias90D}
+                      activeMeses={activeMeses90D}
                       diasVisibles={diasVisibles90D}
                       formatPlainNum={formatPlainNum}
                     />
@@ -1547,20 +1673,22 @@ export default function CashflowPorProyectoTab({
                       entity={cashProyectos90D}
                       calc={calcs90D.proyectos}
                       escala={escala90D}
+                      activeDias={activeDias90D}
+                      activeMeses={activeMeses90D}
                       diasVisibles={diasVisibles90D}
                       formatPlainNum={formatPlainNum}
                     />
                     {/* BLOQUE 3: CONSOLIDADO GRUPO */}
                     <tr style={{ background: "#E2E8F0", borderTop: `2px solid ${tokens.ink}` }}>
-                      <td colSpan={(escala90D === "mensual" ? MESES_90D.length : diasVisibles90D.length) + 2} style={{ padding: "8px 14px", fontWeight: 800, fontSize: 11, letterSpacing: "0.4px", color: tokens.ink }}>
+                      <td colSpan={(escala90D === "mensual" ? activeMeses90D.length : diasVisibles90D.length) + 2} style={{ padding: "8px 14px", fontWeight: 800, fontSize: 11, letterSpacing: "0.4px", color: tokens.ink }}>
                         CONSOLIDADO GRUPO (CASH LINK + CASH PROYECTOS)
                       </td>
                     </tr>
-                    <SummaryRow90D label="Saldo Inicial Consolidado" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].apertura : calcs90D.consolidado.serieDiaria[idx].apertura)} totalVal={calcs90D.consolidado.saldoInicialTotal} escala={escala90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg="#F8FAFC" bold />
-                    <SummaryRow90D label="Total Ingresos Consolidado" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].ingresos : calcs90D.consolidado.serieDiaria[idx].ingresos)} totalVal={calcs90D.consolidado.totalIngresos} escala={escala90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg="#ECFDF5" color={tokens.positive} bold />
-                    <SummaryRow90D label="Total Egresos Consolidado" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].egresos : calcs90D.consolidado.serieDiaria[idx].egresos)} totalVal={calcs90D.consolidado.totalEgresos} escala={escala90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg="#FEF2F2" color={tokens.negative} bold />
-                    <SummaryRow90D label="Posición Neta Consolidada" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].posicion : calcs90D.consolidado.serieDiaria[idx].posicion)} totalVal={calcs90D.consolidado.posicionNeta} escala={escala90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg="#F1F5F9" bold autoColor />
-                    <SummaryRow90D label="Saldo Acumulado Consolidado" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].saldoAcumulado : calcs90D.consolidado.serieDiaria[idx].saldoAcumulado)} totalVal={calcs90D.consolidado.saldoFinal} escala={escala90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg={tokens.ink} color="#FFFFFF" bold dark />
+                    <SummaryRow90D label="Saldo Inicial Consolidado" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].apertura : calcs90D.consolidado.serieDiaria[idx].apertura)} totalVal={calcs90D.consolidado.saldoInicialTotal} escala={escala90D} activeMeses={activeMeses90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg="#F8FAFC" bold />
+                    <SummaryRow90D label="Total Ingresos Consolidado" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].ingresos : calcs90D.consolidado.serieDiaria[idx].ingresos)} totalVal={calcs90D.consolidado.totalIngresos} escala={escala90D} activeMeses={activeMeses90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg="#ECFDF5" color={tokens.positive} bold />
+                    <SummaryRow90D label="Total Egresos Consolidado" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].egresos : calcs90D.consolidado.serieDiaria[idx].egresos)} totalVal={calcs90D.consolidado.totalEgresos} escala={escala90D} activeMeses={activeMeses90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg="#FEF2F2" color={tokens.negative} bold />
+                    <SummaryRow90D label="Posición Neta Consolidada" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].posicion : calcs90D.consolidado.serieDiaria[idx].posicion)} totalVal={calcs90D.consolidado.posicionNeta} escala={escala90D} activeMeses={activeMeses90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg="#F1F5F9" bold autoColor />
+                    <SummaryRow90D label="Saldo Acumulado Consolidado" getter={(idx, isM) => (isM ? calcs90D.consolidado.serieMensual[idx].saldoAcumulado : calcs90D.consolidado.serieDiaria[idx].saldoAcumulado)} totalVal={calcs90D.consolidado.saldoFinal} escala={escala90D} activeMeses={activeMeses90D} diasVisibles={diasVisibles90D} formatPlainNum={formatPlainNum} bg={tokens.ink} color="#FFFFFF" bold dark />
                   </tbody>
                 </table>
               </div>
@@ -1573,6 +1701,8 @@ export default function CashflowPorProyectoTab({
               calc={active90DCalc}
               editable={tab90D !== "proyectos"}
               escala={escala90D}
+              activeDias={activeDias90D}
+              activeMeses={activeMeses90D}
               diasVisibles={diasVisibles90D}
               moneda={moneda}
               divisor={divisor}
@@ -1897,20 +2027,19 @@ export default function CashflowPorProyectoTab({
 
 // ================= SUBCOMPONENTES TABLAS 90D =================
 
-function getPeriodCols(escala, diasVisibles) {
-  return escala === "mensual" ? MESES_90D : diasVisibles;
+function getPeriodCols(escala, diasVisibles, activeMeses) {
+  return escala === "mensual" ? activeMeses : diasVisibles;
 }
 
-function sumRowInPeriod(valores, col, escala) {
+function sumRowInPeriod(valores, col, escala, activeDias) {
   if (escala === "mensual") {
-    return DIAS_90D.filter((d) => d.mes === col.id).reduce((s, d) => s + Number(valores?.[d.fecha] || 0), 0);
+    return activeDias.filter((d) => d.mes === col.id).reduce((s, d) => s + Number(valores?.[d.fecha] || 0), 0);
   }
   return Number(valores?.[col.fecha] || 0);
 }
 
-function ConsolidatedBlockRows({ title, open, onToggle, entity, calc, escala, diasVisibles, formatPlainNum }) {
-  const cols = getPeriodCols(escala, diasVisibles);
-  const isM = escala === "mensual";
+function ConsolidatedBlockRows({ title, open, onToggle, entity, calc, escala, activeDias, activeMeses, diasVisibles, formatPlainNum }) {
+  const cols = getPeriodCols(escala, diasVisibles, activeMeses);
   const colSpan = cols.length + 2;
 
   return (
@@ -1924,15 +2053,15 @@ function ConsolidatedBlockRows({ title, open, onToggle, entity, calc, escala, di
         </td>
       </tr>
 
-      <SummaryRow90D label="Saldo Inicial" getter={(idx, m) => (m ? calc.serieMensual[idx].apertura : calc.serieDiaria[idx].apertura)} totalVal={calc.saldoInicialTotal} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#F8FAFC" bold />
+      <SummaryRow90D label="Saldo Inicial" getter={(idx, m) => (m ? calc.serieMensual[idx].apertura : calc.serieDiaria[idx].apertura)} totalVal={calc.saldoInicialTotal} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#F8FAFC" bold />
 
       {open && (entity?.ingresos || []).map((r) => {
-        const tot = DIAS_90D.reduce((s, d) => s + Number(r.valores?.[d.fecha] || 0), 0);
+        const tot = activeDias.reduce((s, d) => s + Number(r.valores?.[d.fecha] || 0), 0);
         return (
           <tr key={`${entity.id}_ing_${r.id}`} style={{ borderBottom: `1px solid ${tokens.rule}` }}>
             <td className="sticky-col" style={{ position: "sticky", left: 0, zIndex: 3, background: "#fff", padding: "6px 14px 6px 26px", color: tokens.textMuted }}>{r.label}</td>
             {cols.map((col) => {
-              const v = sumRowInPeriod(r.valores, col, escala);
+              const v = sumRowInPeriod(r.valores, col, escala, activeDias);
               return (
                 <td key={col.id || col.fecha} style={{ padding: "6px 10px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: v > 0 ? tokens.positive : tokens.textSoft }}>
                   {formatPlainNum(v)}
@@ -1946,15 +2075,15 @@ function ConsolidatedBlockRows({ title, open, onToggle, entity, calc, escala, di
         );
       })}
 
-      <SummaryRow90D label="Total Ingresos" getter={(idx, m) => (m ? calc.serieMensual[idx].ingresos : calc.serieDiaria[idx].ingresos)} totalVal={calc.totalIngresos} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#ECFDF5" color={tokens.positive} bold />
+      <SummaryRow90D label="Total Ingresos" getter={(idx, m) => (m ? calc.serieMensual[idx].ingresos : calc.serieDiaria[idx].ingresos)} totalVal={calc.totalIngresos} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#ECFDF5" color={tokens.positive} bold />
 
       {open && (entity?.egresos || []).map((r) => {
-        const tot = DIAS_90D.reduce((s, d) => s + Number(r.valores?.[d.fecha] || 0), 0);
+        const tot = activeDias.reduce((s, d) => s + Number(r.valores?.[d.fecha] || 0), 0);
         return (
           <tr key={`${entity.id}_eg_${r.id}`} style={{ borderBottom: `1px solid ${tokens.rule}` }}>
             <td className="sticky-col" style={{ position: "sticky", left: 0, zIndex: 3, background: "#fff", padding: "6px 14px 6px 26px", color: tokens.textMuted }}>{r.label}</td>
             {cols.map((col) => {
-              const v = sumRowInPeriod(r.valores, col, escala);
+              const v = sumRowInPeriod(r.valores, col, escala, activeDias);
               return (
                 <td key={col.id || col.fecha} style={{ padding: "6px 10px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: v > 0 ? tokens.negative : tokens.textSoft }}>
                   {formatPlainNum(v)}
@@ -1968,9 +2097,9 @@ function ConsolidatedBlockRows({ title, open, onToggle, entity, calc, escala, di
         );
       })}
 
-      <SummaryRow90D label="Total Egresos" getter={(idx, m) => (m ? calc.serieMensual[idx].egresos : calc.serieDiaria[idx].egresos)} totalVal={calc.totalEgresos} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#FEF2F2" color={tokens.negative} bold />
-      <SummaryRow90D label="Posición Neta" getter={(idx, m) => (m ? calc.serieMensual[idx].posicion : calc.serieDiaria[idx].posicion)} totalVal={calc.posicionNeta} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#F1F5F9" bold autoColor />
-      <SummaryRow90D label="Saldo Acumulado" getter={(idx, m) => (m ? calc.serieMensual[idx].saldoAcumulado : calc.serieDiaria[idx].saldoAcumulado)} totalVal={calc.saldoFinal} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg={isM ? "#1E293B" : "#1E293B"} color="#FFFFFF" bold dark />
+      <SummaryRow90D label="Total Egresos" getter={(idx, m) => (m ? calc.serieMensual[idx].egresos : calc.serieDiaria[idx].egresos)} totalVal={calc.totalEgresos} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#FEF2F2" color={tokens.negative} bold />
+      <SummaryRow90D label="Posición Neta" getter={(idx, m) => (m ? calc.serieMensual[idx].posicion : calc.serieDiaria[idx].posicion)} totalVal={calc.posicionNeta} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#F1F5F9" bold autoColor />
+      <SummaryRow90D label="Saldo Acumulado" getter={(idx, m) => (m ? calc.serieMensual[idx].saldoAcumulado : calc.serieDiaria[idx].saldoAcumulado)} totalVal={calc.saldoFinal} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#1E293B" color="#FFFFFF" bold dark />
     </>
   );
 }
@@ -1981,6 +2110,8 @@ function Entity90DMatrix({
   calc,
   editable,
   escala,
+  activeDias,
+  activeMeses,
   diasVisibles,
   moneda,
   divisor,
@@ -1994,13 +2125,16 @@ function Entity90DMatrix({
   onCommitEdit,
   onSwitchToDiaria,
 }) {
-  const cols = getPeriodCols(escala, diasVisibles);
+  const cols = getPeriodCols(escala, diasVisibles, activeMeses);
+  const periodoLabel = activeMeses.length > 0
+    ? `${activeMeses[0].label} – ${activeMeses[activeMeses.length - 1].label}`
+    : "Dic 26 – Mar 27";
 
   return (
     <div style={{ background: tokens.surface, border: `1px solid ${tokens.rule}`, borderRadius: 10, overflow: "hidden" }}>
       <div style={{ padding: "12px 16px", borderBottom: `1px solid ${tokens.rule}`, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
         <div style={{ fontSize: 13, fontWeight: 600, color: tokens.ink }}>
-          Cashflow 90D · {entity?.nombre} ({escala === "mensual" ? "Resumen Mensual Dic 26 – Mar 27" : "Detalle Diario 65 Días"})
+          Cashflow 90D · {entity?.nombre} ({escala === "mensual" ? `Resumen Mensual ${periodoLabel}` : `Detalle Diario ${activeDias.length} Días`})
         </div>
         {editable && escala === "mensual" && (
           <button
@@ -2017,7 +2151,7 @@ function Entity90DMatrix({
               cursor: "pointer",
             }}
           >
-            Pasar a Detalle 65 Días para editar celdas diarias
+            Pasar a Detalle {activeDias.length} Días para editar celdas diarias
           </button>
         )}
         {editable && escala === "diaria" && (
@@ -2107,12 +2241,12 @@ function Entity90DMatrix({
             </tr>
 
             {openIng && (entity?.ingresos || []).map((r) => {
-              const tot = DIAS_90D.reduce((s, d) => s + Number(r.valores?.[d.fecha] || 0), 0);
+              const tot = activeDias.reduce((s, d) => s + Number(r.valores?.[d.fecha] || 0), 0);
               return (
                 <tr key={r.id} style={{ borderBottom: `1px solid ${tokens.rule}` }}>
                   <td className="sticky-col" style={{ position: "sticky", left: 0, zIndex: 3, background: "#fff", padding: "7px 14px 7px 26px", color: tokens.inkSoft }}>{r.label}</td>
                   {cols.map((col) => {
-                    const v = sumRowInPeriod(r.valores, col, escala);
+                    const v = sumRowInPeriod(r.valores, col, escala, activeDias);
                     const canEd = editable && escala === "diaria";
                     const isEd = canEd && editingCell && editingCell.entId === entId && editingCell.section === "ingresos" && editingCell.rowId === r.id && editingCell.fecha === col.fecha;
                     return (
@@ -2145,7 +2279,7 @@ function Entity90DMatrix({
               );
             })}
 
-            <SummaryRow90D label="Total Ingresos" getter={(idx, m) => (m ? calc.serieMensual[idx].ingresos : calc.serieDiaria[idx].ingresos)} totalVal={calc.totalIngresos} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#ECFDF5" color={tokens.positive} bold />
+            <SummaryRow90D label="Total Ingresos" getter={(idx, m) => (m ? calc.serieMensual[idx].ingresos : calc.serieDiaria[idx].ingresos)} totalVal={calc.totalIngresos} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#ECFDF5" color={tokens.positive} bold />
 
             {/* EGRESOS */}
             <tr onClick={onToggleEg} style={{ background: "#FAFBF9", cursor: "pointer", borderBottom: `1px solid ${tokens.rule}` }}>
@@ -2158,12 +2292,12 @@ function Entity90DMatrix({
             </tr>
 
             {openEg && (entity?.egresos || []).map((r) => {
-              const tot = DIAS_90D.reduce((s, d) => s + Number(r.valores?.[d.fecha] || 0), 0);
+              const tot = activeDias.reduce((s, d) => s + Number(r.valores?.[d.fecha] || 0), 0);
               return (
                 <tr key={r.id} style={{ borderBottom: `1px solid ${tokens.rule}` }}>
                   <td className="sticky-col" style={{ position: "sticky", left: 0, zIndex: 3, background: "#fff", padding: "7px 14px 7px 26px", color: tokens.inkSoft }}>{r.label}</td>
                   {cols.map((col) => {
-                    const v = sumRowInPeriod(r.valores, col, escala);
+                    const v = sumRowInPeriod(r.valores, col, escala, activeDias);
                     const canEd = editable && escala === "diaria";
                     const isEd = canEd && editingCell && editingCell.entId === entId && editingCell.section === "egresos" && editingCell.rowId === r.id && editingCell.fecha === col.fecha;
                     return (
@@ -2196,9 +2330,9 @@ function Entity90DMatrix({
               );
             })}
 
-            <SummaryRow90D label="Total Egresos" getter={(idx, m) => (m ? calc.serieMensual[idx].egresos : calc.serieDiaria[idx].egresos)} totalVal={calc.totalEgresos} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#FEF2F2" color={tokens.negative} bold />
-            <SummaryRow90D label={escala === "mensual" ? "Posición Mensual" : "Posición Diaria"} getter={(idx, m) => (m ? calc.serieMensual[idx].posicion : calc.serieDiaria[idx].posicion)} totalVal={calc.posicionNeta} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#F1F5F9" bold autoColor />
-            <SummaryRow90D label="Saldo Acumulado" getter={(idx, m) => (m ? calc.serieMensual[idx].saldoAcumulado : calc.serieDiaria[idx].saldoAcumulado)} totalVal={calc.saldoFinal} escala={escala} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg={tokens.ink} color="#FFFFFF" bold dark />
+            <SummaryRow90D label="Total Egresos" getter={(idx, m) => (m ? calc.serieMensual[idx].egresos : calc.serieDiaria[idx].egresos)} totalVal={calc.totalEgresos} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#FEF2F2" color={tokens.negative} bold />
+            <SummaryRow90D label={escala === "mensual" ? "Posición Mensual" : "Posición Diaria"} getter={(idx, m) => (m ? calc.serieMensual[idx].posicion : calc.serieDiaria[idx].posicion)} totalVal={calc.posicionNeta} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg="#F1F5F9" bold autoColor />
+            <SummaryRow90D label="Saldo Acumulado" getter={(idx, m) => (m ? calc.serieMensual[idx].saldoAcumulado : calc.serieDiaria[idx].saldoAcumulado)} totalVal={calc.saldoFinal} escala={escala} activeMeses={activeMeses} diasVisibles={diasVisibles} formatPlainNum={formatPlainNum} bg={tokens.ink} color="#FFFFFF" bold dark />
           </tbody>
         </table>
       </div>
@@ -2206,9 +2340,9 @@ function Entity90DMatrix({
   );
 }
 
-function SummaryRow90D({ label, getter, totalVal, escala, diasVisibles, formatPlainNum, bg = "#FFFFFF", color = tokens.ink, bold = false, autoColor = false, dark = false }) {
+function SummaryRow90D({ label, getter, totalVal, escala, activeMeses, diasVisibles, formatPlainNum, bg = "#FFFFFF", color = tokens.ink, bold = false, autoColor = false, dark = false }) {
   const isM = escala === "mensual";
-  const cols = isM ? MESES_90D : diasVisibles;
+  const cols = isM ? activeMeses : diasVisibles;
   return (
     <tr style={{ background: bg, borderBottom: `1px solid ${dark ? "#0B1120" : tokens.ruleStrong}`, color }}>
       <td className="sticky-col" style={{ position: "sticky", left: 0, zIndex: 3, background: bg, padding: "9px 14px", fontWeight: bold ? 700 : 500, color }}>

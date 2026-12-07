@@ -639,6 +639,7 @@ export function buildDefault90DData() {
   return {
     tcRef: CASHFLOW_90D_DEFAULT_TC,
     fechaCorte: CASHFLOW_90D_CORTE,
+    dias: DIAS_90D,
     cash_link: cashLink,
     boulevard,
     neuquen,
@@ -646,17 +647,50 @@ export function buildDefault90DData() {
   };
 }
 
-// Calcula la serie diaria de 65 días, indicadores clave y agregado mensual para una entidad o combinación de entidades
-export function calcular90DEntity(entity) {
+const MESES_SHORT_ES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
+
+export function buildDias90DFromDates(dateStrings = []) {
+  const uniqueSorted = Array.from(
+    new Set((dateStrings || []).map((d) => String(d || "").trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))
+  ).sort();
+  if (uniqueSorted.length === 0) return DIAS_90D;
+  return uniqueSorted.map((fecha, idx) => {
+    const [y, m] = fecha.split("-");
+    const mesIdx = Math.max(0, Math.min(11, Number(m) - 1));
+    return {
+      dia: idx + 1,
+      fecha,
+      mes: `${y}-${m}`,
+      mesLabel: `${MESES_SHORT_ES[mesIdx]} ${y}`,
+    };
+  });
+}
+
+export function extractMesesFromDias(diasList = DIAS_90D) {
+  const list = Array.isArray(diasList) && diasList.length > 0 ? diasList : DIAS_90D;
+  const seen = new Map();
+  list.forEach((d) => {
+    if (d?.mes && !seen.has(d.mes)) {
+      seen.set(d.mes, { id: d.mes, label: d.mesLabel || d.mes });
+    }
+  });
+  return Array.from(seen.values());
+}
+
+// Calcula la serie diaria, indicadores clave y agregado mensual para una entidad o combinación de entidades
+export function calcular90DEntity(entity, diasList = DIAS_90D) {
+  const activeDias = Array.isArray(diasList) && diasList.length > 0 ? diasList : DIAS_90D;
+  const activeMeses = extractMesesFromDias(activeDias);
+
   let saldoCorriente = Number(entity?.saldoInicial || 0);
   let totalIngresos = 0;
   let totalEgresos = 0;
   let saldoMinimo = Infinity;
-  let fechaMinimo = DIAS_90D[0]?.fecha || "";
+  let fechaMinimo = activeDias[0]?.fecha || "";
   let primerQuiebre = null;
   let importeQuiebre = 0;
 
-  const serieDiaria = DIAS_90D.map((d) => {
+  const serieDiaria = activeDias.map((d) => {
     // Si existe un arqueo / ajuste de apertura explícito en la fecha, se aplica igual que en la planilla oficial
     const apertura = entity?.ajustesSaldo && Object.prototype.hasOwnProperty.call(entity.ajustesSaldo, d.fecha)
       ? Number(entity.ajustesSaldo[d.fecha])
@@ -701,8 +735,8 @@ export function calcular90DEntity(entity) {
   const posicionNeta = totalIngresos - totalEgresos;
   const necesidadFinanciamiento = saldoMinimo < 0 ? Math.abs(saldoMinimo) : 0;
 
-  // Agregación mensual (Dic 26, Ene 27, Feb 27, Mar 27)
-  const serieMensual = MESES_90D.map((m) => {
+  // Agregación mensual dinámica según el horizonte de fechas
+  const serieMensual = activeMeses.map((m) => {
     const diasMes = serieDiaria.filter((s) => s.mes === m.id);
     const apertura = diasMes.length > 0 ? diasMes[0].apertura : 0;
     const ingresos = diasMes.reduce((s, d) => s + d.ingresos, 0);
@@ -737,7 +771,8 @@ export function calcular90DEntity(entity) {
 }
 
 // Combina múltiples entidades (ej: Cash Proyectos = Boulevard + Neuquén + #300 T3-T4, o Consolidado Grupo = Cash Link + Cash Proyectos)
-export function merge90DEntities(id, nombre, entitiesList) {
+export function merge90DEntities(id, nombre, entitiesList, diasList = DIAS_90D) {
+  const activeDias = Array.isArray(diasList) && diasList.length > 0 ? diasList : DIAS_90D;
   const saldoInicial = entitiesList.reduce((s, e) => s + Number(e?.saldoInicial || 0), 0);
 
   // Recoge todos los conceptos únicos conservando el orden
@@ -759,9 +794,9 @@ export function merge90DEntities(id, nombre, entitiesList) {
   };
 
   // Preservar ajustesSaldo compuestos si alguna entidad tiene arqueo explícito en una fecha
-  const calcs = entitiesList.map((e) => calcular90DEntity(e));
+  const calcs = entitiesList.map((e) => calcular90DEntity(e, activeDias));
   const mergedAjustes = {};
-  DIAS_90D.forEach((d, idx) => {
+  activeDias.forEach((d, idx) => {
     const hasExplicit = entitiesList.some((e) => e?.ajustesSaldo && Object.prototype.hasOwnProperty.call(e.ajustesSaldo, d.fecha));
     if (hasExplicit) {
       mergedAjustes[d.fecha] = calcs.reduce((sum, c) => sum + (c.serieDiaria[idx]?.apertura || 0), 0);

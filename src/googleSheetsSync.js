@@ -1,6 +1,12 @@
 import { BASE_INCOME, BASE_EXPENSE, slugify } from "./categories";
 import { parsearNumeroExcel } from "./ImportadorMatrizExcel";
 import { clearCachedAccessToken } from "./googleSheetsAuth";
+import {
+  CASHFLOW_90D_DEFAULT_TC,
+  DIAS_90D,
+  buildDefault90DData,
+  buildDias90DFromDates,
+} from "./cashflow90dData";
 
 const SHEETS_API_BASE = "https://sheets.googleapis.com/v4/spreadsheets";
 
@@ -586,11 +592,21 @@ export function parseMatrixSheetMovements(
       sectionsMap.set(secName, {
         name: secName,
         saldoInicial: null,
+        saldoInicialByDate: {},
         conceptCount: 0,
       });
     }
     return sectionsMap.get(secName);
   };
+
+  const KNOWN_CONCEPT_COMPACT = new Set([
+    "mkt", "rrhh", "cx", "tdyset", "tdys", "otros", "socios", "prestamos",
+    "tarjetas", "externos", "seguros", "mensuales", "colonia", "ventas",
+    "contratistas", "proveedores", "postventa", "bajaclientes", "chequesemitidos",
+    "sueldosoficina", "cargassociales", "quincenaobra", "planesdepagoimpuestos",
+    "rentaanticipada", "pagosdeldia", "ingresossigma", "posiblesventas",
+    "cobranzascuotas", "pagoscupos", "cuposlink",
+  ]);
 
   for (let r = dateRowIdx + 1; r < rows.length; r++) {
     const row = rows[r] || [];
@@ -611,19 +627,28 @@ export function parseMatrixSheetMovements(
     }
     if (inConsolidado) continue;
 
-    // Detectar cambio de bloque/empresa (ej: "CASH LINK", "CASH SOCIOS", "CASH AZLEPI", etc.)
+    // Detectar cambio de bloque/empresa (ej: "CASH LINK", "CASH SOCIOS", "CASH BOULEVARD", "CASH NEUQUEN", "#300 T3-T4")
     const hasNumericValues = dateColumns.some((dc) => {
       const val = row[dc.colIndex];
       return val !== null && val !== undefined && String(val).trim() !== "";
     });
     const isSubheaderEgreso = compact === "egresos" || compact === "egreso";
     const isSubheaderIngreso = compact === "ingresos" || compact === "ingreso";
+    const isKnownSectionLabel =
+      !KNOWN_CONCEPT_COMPACT.has(compact) &&
+      (norm.startsWith("cash ") ||
+        norm === "boulevard" ||
+        norm === "neuquen" ||
+        norm.startsWith("#300") ||
+        norm.startsWith("300 t3") ||
+        norm.startsWith("grupo link") ||
+        norm.startsWith("proyecto "));
 
     if (
       !hasNumericValues &&
       !isSubheaderEgreso &&
       !isSubheaderIngreso &&
-      (norm.startsWith("cash ") || /^[A-Z0-9\s.#+-]{3,35}$/.test(rawLabel))
+      isKnownSectionLabel
     ) {
       currentSection = rawLabel.trim();
       currentTipo = "ingreso";
@@ -655,12 +680,21 @@ export function parseMatrixSheetMovements(
       continue;
     }
 
-    // Saldo Inicial del bloque
+    // Saldo Inicial del bloque (primera columna y por fecha para detectar arqueos intermedios)
     if (compact.includes("saldoinicial")) {
       const secObj = ensureSection(currentSection);
       const firstDaySaldo = parsearNumeroExcel(row[firstDateColIdx]);
       const cutoffColSaldo = firstDateColIdx > 1 ? parsearNumeroExcel(row[1]) : 0;
       secObj.saldoInicial = firstDaySaldo !== 0 ? firstDaySaldo : cutoffColSaldo;
+      dateColumns.forEach((dc) => {
+        const rawCell = row[dc.colIndex];
+        if (rawCell !== null && rawCell !== undefined && String(rawCell).trim() !== "") {
+          const parsedNum = parsearNumeroExcel(rawCell);
+          if (!isNaN(parsedNum)) {
+            secObj.saldoInicialByDate[dc.fecha] = parsedNum;
+          }
+        }
+      });
       continue;
     }
 
@@ -1116,3 +1150,406 @@ export async function deleteMovementRowInSheet(
     }),
   });
 }
+
+// ============================================================================
+// SINCRONIZACIÓN COMPLETA PANEL 90D (CASH LINK + BOULEVARD + NEUQUÉN + #300 T3-T4)
+// ============================================================================
+function scoreTabForEntity(entityId, title) {
+  const c = normalizeCompact(title);
+  if (entityId === "boulevard") {
+    if (c.includes("boulevard")) return c.includes("resumen") ? 60 : 100;
+    return 0;
+  }
+  if (entityId === "neuquen") {
+    if (c.includes("neuquen")) return c.includes("resumen") ? 60 : 100;
+    return 0;
+  }
+  if (entityId === "300_t3_t4") {
+    if (c.includes("300")) return c.includes("resumen") ? 60 : 100;
+    if (c.includes("t3t4") || c.includes("t3")) return 80;
+    return 0;
+  }
+  if (entityId === "cash_link") {
+    if (c.includes("cashlink") || c.includes("grupolink")) return 100;
+    if (c === "link") return 90;
+    if (c.includes("link") && !c.includes("proyectos")) return 75;
+    return 0;
+  }
+  return 0;
+}
+
+function sectionMatchesEntity(entityId, sectionName, configuredFilter = "") {
+  const c = normalizeCompact(sectionName);
+  if (entityId === "boulevard") return c.includes("boulevard");
+  if (entityId === "neuquen") return c.includes("neuquen");
+  if (entityId === "300_t3_t4") return c.includes("300") || c.includes("t3t4");
+  if (entityId === "cash_link") {
+    if (configuredFilter && configuredFilter !== "ALL" && normalizeCompact(configuredFilter) === c) {
+      return true;
+    }
+    return c.includes("cashlink") || c.includes("grupolink") || c === "link";
+  }
+  return false;
+}
+
+function extractEntitySliceFromParsed(parsed, entityId, { isDedicatedTab = false, configuredFilter = "" } = {}) {
+  if (!parsed) return null;
+
+  if (parsed.format !== "matriz") {
+    // En formato tabular (1 fila = 1 movimiento), solo aplica a la entidad configurada (por defecto cash_link)
+    if (entityId !== "cash_link" && !isDedicatedTab) return null;
+    return {
+      matched: (parsed.movements || []).length > 0,
+      movements: parsed.movements || [],
+      saldoInicial: parsed.saldoInicialVal ?? null,
+      saldoInicialByDate: {},
+      dateColumns: [],
+    };
+  }
+
+  const sections = parsed.sections || [];
+  const matchingSec = sections.find((s) => sectionMatchesEntity(entityId, s.name, configuredFilter));
+
+  if (matchingSec) {
+    const secKey = normalizeCompact(matchingSec.name);
+    return {
+      matched: true,
+      movements: (parsed.movements || []).filter((m) => normalizeCompact(m.sectionName) === secKey),
+      saldoInicial: matchingSec.saldoInicial,
+      saldoInicialByDate: matchingSec.saldoInicialByDate || {},
+      dateColumns: parsed.dateColumns || [],
+    };
+  }
+
+  // Si es una pestaña dedicada al proyecto o tiene una sola sección ("PRINCIPAL"), tomar todos sus movimientos
+  if (isDedicatedTab || (entityId === "cash_link" && sections.length <= 1)) {
+    const primarySec = sections[0];
+    return {
+      matched: (parsed.movements || []).length > 0 || (primarySec && primarySec.saldoInicial !== null),
+      movements: parsed.movements || [],
+      saldoInicial: primarySec?.saldoInicial ?? parsed.saldoInicialVal ?? null,
+      saldoInicialByDate: primarySec?.saldoInicialByDate || {},
+      dateColumns: parsed.dateColumns || [],
+    };
+  }
+
+  return null;
+}
+
+function findMatchingRowIndex(rows, conceptRaw, conceptKey) {
+  const normRaw = normalizeCompact(conceptRaw);
+  const normKey = normalizeCompact(conceptKey);
+  if (!normRaw && !normKey) return -1;
+
+  // Coincidencia exacta por id o label normalizado
+  let idx = rows.findIndex(
+    (r) =>
+      normalizeCompact(r.id) === normRaw ||
+      normalizeCompact(r.label) === normRaw ||
+      (normKey && (normalizeCompact(r.id) === normKey || normalizeCompact(r.label) === normKey))
+  );
+  if (idx !== -1) return idx;
+
+  // Equivalencias conocidas entre 90D y nomenclatura de categorías
+  const aliasMap = {
+    tdys: "tdyset",
+    tdyset: "tdys",
+    otrosingresos: "otros",
+    otrosegresos: "otros",
+    otros: "otros",
+    ingresossigma: "ingresossigma",
+    cobranzascuotas: "cobranzascuotas",
+    posiblesventas: "posiblesventas",
+    chequesemitidos: "chequesemitidos",
+    planesdepagoimpuestos: "planesimpuestos",
+    planesimpuestos: "planesdepagoimpuestos",
+    sueldosoficina: "sueldosoficina",
+    cargassocialesazlepiysigma: "cargassociales",
+    cargassociales: "cargassociales",
+    quincenaobra: "quincenaobra",
+    rentaanticipada: "rentaanticipada",
+    bajaclientes: "bajaclientes",
+    pagosdeldia: "pagosdeldia",
+    pagosdia: "pagosdeldia",
+    postventa: "postventa",
+    cuposlink: "cuposlink",
+    pagoscupos: "pagoscupos",
+  };
+  const altRaw = aliasMap[normRaw];
+  const altKey = aliasMap[normKey];
+  idx = rows.findIndex((r) => {
+    const rId = normalizeCompact(r.id);
+    const rLbl = normalizeCompact(r.label);
+    return (
+      (altRaw && (rId === altRaw || rLbl === altRaw)) ||
+      (altKey && (rId === altKey || rLbl === altKey))
+    );
+  });
+  return idx;
+}
+
+function build90DEntityFromSlice(baseEntity, slice, diasList, tcUsed) {
+  const ingresos = (baseEntity?.ingresos || []).map((r) => ({ id: r.id, label: r.label, valores: {} }));
+  const egresos = (baseEntity?.egresos || []).map((r) => ({ id: r.id, label: r.label, valores: {} }));
+
+  const appendOrAccumulate = (list, mov) => {
+    const rawLabel = String(mov.conceptoRaw || mov.conceptoKey || "Otros").trim();
+    const matchIdx = findMatchingRowIndex(list, rawLabel, mov.conceptoKey);
+    const amount = Number(mov.montoArs || 0) + Number(mov.montoUsd || 0) * Number(tcUsed || CASHFLOW_90D_DEFAULT_TC);
+    if (amount === 0) return;
+
+    let targetRow;
+    if (matchIdx !== -1) {
+      targetRow = list[matchIdx];
+    } else {
+      const cleanId = slugify(rawLabel) || slugify(mov.conceptoKey) || `rubro_${list.length + 1}`;
+      targetRow = { id: cleanId, label: rawLabel, valores: {} };
+      list.push(targetRow);
+    }
+    targetRow.valores[mov.fecha] = (targetRow.valores[mov.fecha] || 0) + amount;
+  };
+
+  (slice.movements || []).forEach((mov) => {
+    if (!mov.fecha) return;
+    if (mov.tipo === "ingreso") appendOrAccumulate(ingresos, mov);
+    else appendOrAccumulate(egresos, mov);
+  });
+
+  const saldoInicial =
+    slice.saldoInicial !== null && slice.saldoInicial !== undefined && !isNaN(slice.saldoInicial)
+      ? Number(slice.saldoInicial)
+      : Number(baseEntity?.saldoInicial || 0);
+
+  // Detectar ajustes explícitos de Saldo Inicial en fechas intermedias (arqueos)
+  const ajustesSaldo = {};
+  const byDate = slice.saldoInicialByDate || {};
+  if (Object.keys(byDate).length > 1) {
+    let running = saldoInicial;
+    for (let i = 0; i < diasList.length; i += 1) {
+      const f = diasList[i].fecha;
+      if (i > 0 && Object.prototype.hasOwnProperty.call(byDate, f)) {
+        const sheetOpening = Number(byDate[f]);
+        if (Math.abs(sheetOpening - running) > 5) {
+          ajustesSaldo[f] = sheetOpening;
+          running = sheetOpening;
+        }
+      }
+      let ingDia = 0;
+      let egDia = 0;
+      ingresos.forEach((r) => { ingDia += Number(r.valores?.[f] || 0); });
+      egresos.forEach((r) => { egDia += Number(r.valores?.[f] || 0); });
+      running = running + ingDia - egDia;
+    }
+  } else if (baseEntity?.ajustesSaldo && diasList.length > 0 && diasList[0].fecha === DIAS_90D[0].fecha) {
+    // Si la pestaña no expone fila de Saldo Inicial día a día (ej. tabular), conservar ajustes compatibles si corresponden al mismo horizonte
+    Object.entries(baseEntity.ajustesSaldo).forEach(([k, v]) => {
+      if (diasList.some((d) => d.fecha === k)) ajustesSaldo[k] = v;
+    });
+  }
+
+  return {
+    id: baseEntity.id,
+    nombre: baseEntity.nombre,
+    saldoInicial,
+    ajustesSaldo,
+    ingresos,
+    egresos,
+  };
+}
+
+export async function sync90DDataFromGoogleSheet({
+  accessToken,
+  sheetConfig,
+  current90DData,
+  extraIncomeCats = [],
+  extraExpenseCats = [],
+}) {
+  if (!sheetConfig?.spreadsheetId) {
+    throw new Error("Configurá primero una planilla de Google Sheets vinculada.");
+  }
+
+  const base90D =
+    current90DData && current90DData.cash_link && current90DData.boulevard && current90DData.neuquen && current90DData["300_t3_t4"]
+      ? current90DData
+      : buildDefault90DData();
+
+  const meta = await fetchSpreadsheetMeta(accessToken, sheetConfig.spreadsheetId);
+  const sheets = meta.sheets || [];
+  if (sheets.length === 0) {
+    throw new Error("La planilla de Google Sheets no contiene pestañas legibles.");
+  }
+
+  const pickBestTab = (entityId) => {
+    let best = null;
+    let bestScore = 0;
+    sheets.forEach((t) => {
+      const sc = scoreTabForEntity(entityId, t.title);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = t;
+      }
+    });
+    return best;
+  };
+
+  const configuredTab = sheets.find((s) => s.title === sheetConfig.sheetName) || null;
+  const tabMap = {
+    cash_link: pickBestTab("cash_link") || configuredTab || sheets[0],
+    boulevard: pickBestTab("boulevard"),
+    neuquen: pickBestTab("neuquen"),
+    "300_t3_t4": pickBestTab("300_t3_t4"),
+  };
+
+  // Cargar pestañas adicionales de consolidado/resumen por si traen varios bloques en una sola hoja
+  const resumenTab =
+    sheets.find((t) => {
+      const c = normalizeCompact(t.title);
+      return c.includes("resumen") || c.includes("consolidado") || c.includes("proyeccion90d");
+    }) || null;
+
+  const tabsToFetch = new Map();
+  if (configuredTab) tabsToFetch.set(configuredTab.title, configuredTab);
+  if (resumenTab) tabsToFetch.set(resumenTab.title, resumenTab);
+  Object.values(tabMap).forEach((t) => {
+    if (t) tabsToFetch.set(t.title, t);
+  });
+
+  const parsedByTitle = new Map();
+  let detectedTC = null;
+  let fechaCorte = null;
+
+  for (const [title, tabInfo] of tabsToFetch.entries()) {
+    const rawRows = await fetchSheetRawRows(accessToken, sheetConfig.spreadsheetId, title, tabInfo);
+    const parseOpts =
+      configuredTab && title === configuredTab.title && sheetConfig.sheetFormat && sheetConfig.sheetFormat !== "auto"
+        ? { ...sheetConfig, sectionFilter: "ALL" }
+        : { sheetFormat: "auto", sectionFilter: "ALL" };
+    const parsed = parseSheetAuto(rawRows, parseOpts, extraIncomeCats, extraExpenseCats);
+    parsedByTitle.set(title, parsed);
+    if (!detectedTC && parsed.detectedTC) detectedTC = Number(parsed.detectedTC);
+    if (!fechaCorte && parsed.fechaCorte) fechaCorte = parsed.fechaCorte;
+  }
+
+  // Si hay celda de Saldo Inicial configurada para el sheet principal, leerla explícitamente
+  let explicitLinkSaldo = null;
+  if (sheetConfig.saldoInicialCell && configuredTab) {
+    try {
+      explicitLinkSaldo = await fetchSingleCellValue(
+        accessToken,
+        sheetConfig.spreadsheetId,
+        configuredTab.title,
+        sheetConfig.saldoInicialCell
+      );
+    } catch {
+      explicitLinkSaldo = null;
+    }
+  }
+
+  const slices = {};
+  const entityIds = ["cash_link", "boulevard", "neuquen", "300_t3_t4"];
+  entityIds.forEach((entityId) => {
+    const dedicatedTab = tabMap[entityId];
+    if (dedicatedTab && parsedByTitle.has(dedicatedTab.title)) {
+      const s = extractEntitySliceFromParsed(parsedByTitle.get(dedicatedTab.title), entityId, {
+        isDedicatedTab: Boolean(scoreTabForEntity(entityId, dedicatedTab.title) > 0),
+        configuredFilter: entityId === "cash_link" ? sheetConfig.sectionFilter : "",
+      });
+      if (s && s.matched) {
+        slices[entityId] = { ...s, sourceTab: dedicatedTab.title };
+        return;
+      }
+    }
+    // Buscar sección dentro de la pestaña configurada o pestaña de resumen consolidado
+    const fallbackTabs = [configuredTab, resumenTab].filter(Boolean);
+    for (const fb of fallbackTabs) {
+      const parsed = parsedByTitle.get(fb.title);
+      const s = extractEntitySliceFromParsed(parsed, entityId, {
+        isDedicatedTab: false,
+        configuredFilter: entityId === "cash_link" ? sheetConfig.sectionFilter : "",
+      });
+      if (s && s.matched) {
+        slices[entityId] = { ...s, sourceTab: fb.title };
+        break;
+      }
+    }
+  });
+
+  if (slices.cash_link && explicitLinkSaldo !== null && !isNaN(explicitLinkSaldo)) {
+    slices.cash_link.saldoInicial = Number(explicitLinkSaldo);
+  }
+
+  // Construir horizonte de fechas según las columnas matriciales leídas (o preservar horizonte actual si es tabular)
+  const matrixDates = new Set();
+  Object.values(slices).forEach((sl) => {
+    (sl.dateColumns || []).forEach((dc) => {
+      if (dc?.fecha) matrixDates.add(dc.fecha);
+    });
+  });
+
+  let nextDias = Array.isArray(base90D.dias) && base90D.dias.length > 0 ? base90D.dias : DIAS_90D;
+  if (matrixDates.size >= 5) {
+    nextDias = buildDias90DFromDates(Array.from(matrixDates));
+  } else {
+    const tabDates = new Set();
+    Object.values(slices).forEach((sl) => {
+      (sl.movements || []).forEach((m) => {
+        if (m.fecha) tabDates.add(m.fecha);
+      });
+    });
+    if (tabDates.size > 0) {
+      const allInsideCurrent = Array.from(tabDates).every((f) => nextDias.some((d) => d.fecha === f));
+      if (!allInsideCurrent) {
+        nextDias = buildDias90DFromDates([
+          ...nextDias.map((d) => d.fecha),
+          ...Array.from(tabDates),
+        ]);
+      }
+    }
+  }
+
+  const tcUsed = detectedTC || Number(base90D.tcRef || CASHFLOW_90D_DEFAULT_TC);
+  const updatedEntities = [];
+
+  const nextEntities = {};
+  entityIds.forEach((entityId) => {
+    if (slices[entityId]) {
+      nextEntities[entityId] = build90DEntityFromSlice(base90D[entityId], slices[entityId], nextDias, tcUsed);
+      updatedEntities.push(entityId);
+    } else {
+      nextEntities[entityId] = base90D[entityId];
+    }
+  });
+
+  if (updatedEntities.length === 0) {
+    throw new Error(
+      `No se encontraron datos de Cash Link ni de Proyectos en las pestañas leídas (${Array.from(tabsToFetch.keys()).join(", ")}). Verificá la pestaña vinculada en Configuración.`
+    );
+  }
+
+  const next90DData = {
+    ...base90D,
+    tcRef: tcUsed,
+    fechaCorte: fechaCorte || nextDias[0]?.fecha || base90D.fechaCorte,
+    dias: nextDias,
+    cash_link: nextEntities.cash_link,
+    boulevard: nextEntities.boulevard,
+    neuquen: nextEntities.neuquen,
+    "300_t3_t4": nextEntities["300_t3_t4"],
+  };
+
+  const labelMap = {
+    cash_link: "Cash Link",
+    boulevard: "Boulevard",
+    neuquen: "Neuquén",
+    "300_t3_t4": "#300 T3-T4",
+  };
+
+  return {
+    next90DData,
+    updatedEntities,
+    detectedTC: tcUsed,
+    fechaCorte: next90DData.fechaCorte,
+    sourceSummary: updatedEntities.map((id) => labelMap[id] || id).join(", "),
+  };
+}
+
