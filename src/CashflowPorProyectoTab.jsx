@@ -1029,103 +1029,7 @@ export default function CashflowPorProyectoTab({
             />
           </div>
 
-          {/* TABLA RESUMEN DE LAS ENTIDADES DENTRO DEL CONSOLIDADO O CASH PROYECTOS */}
-          {(tab90D === "consolidado" || tab90D === "proyectos") && (
-            <div style={{ background: tokens.surface, border: `1px solid ${tokens.rule}`, borderRadius: 10, overflow: "hidden" }}>
-              <div style={{ padding: "13px 18px", borderBottom: `1px solid ${tokens.rule}`, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-                <div>
-                  <h2 style={{ margin: 0, fontFamily: tokens.fontDisplay, fontSize: 16.5, fontWeight: 600, color: tokens.ink }}>
-                    {tab90D === "consolidado"
-                      ? "Desglose Consolidado 90D · Cash Link + Cash Proyectos"
-                      : "Desglose Cash Proyectos (Boulevard + Neuquén + #300 T3-T4)"}
-                  </h2>
-                  <div style={{ fontSize: 12, color: tokens.textMuted, marginTop: 2 }}>
-                    Hacé clic en cualquier entidad para editar sus días o rubros; el consolidado se recalcula al instante.
-                  </div>
-                </div>
-              </div>
-
-              <div className="table-scroll" style={{ overflowX: "auto" }}>
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
-                  <thead>
-                    <tr style={{ background: "#F6F7F4", borderBottom: `1px solid ${tokens.ruleStrong}`, color: tokens.textMuted, textTransform: "uppercase", fontSize: 10.5, letterSpacing: "0.4px" }}>
-                      <th style={{ padding: "10px 16px", textAlign: "left", fontWeight: 700 }}>Entidad / Bloque</th>
-                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Saldo Inicial</th>
-                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Ingresos 90D</th>
-                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Egresos 90D</th>
-                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Posición 90D</th>
-                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Saldo Final</th>
-                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Día de Quiebre</th>
-                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Importe de Quiebre</th>
-                      <th style={{ padding: "10px 16px", textAlign: "right", fontWeight: 700 }}>Necesidad Financiamiento</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {[
-                      ...(tab90D === "consolidado" ? [{ id: "cash_link", nombre: "Cash Link (Grupo Link)", color: "#0E1524", isLink: true }] : []),
-                      { id: "boulevard", nombre: "Boulevard", color: "#B8862A" },
-                      { id: "neuquen", nombre: "Neuquén", color: "#0E7C66" },
-                      { id: "300_t3_t4", nombre: "#300 T3-T4", color: "#3B82F6" },
-                      { id: "proyectos", nombre: "Subtotal Cash Proyectos", color: tokens.gold, isSubtotal: true },
-                      ...(tab90D === "consolidado" ? [{ id: "consolidado", nombre: "Consolidado Grupo (Link + Proyectos)", color: tokens.ink, isTotal: true }] : []),
-                    ].map((row) => {
-                      const c = calcs90D[row.id];
-                      const rowBg = row.isTotal ? tokens.ink : row.isSubtotal ? "#F4F6F1" : "#FFFFFF";
-                      const rowColor = row.isTotal ? "#FFFFFF" : tokens.ink;
-                      return (
-                        <tr
-                          key={row.id}
-                          onClick={() => {
-                            if (row.id !== tab90D) setTab90D(row.id);
-                          }}
-                          style={{
-                            borderBottom: `1px solid ${tokens.rule}`,
-                            background: rowBg,
-                            color: rowColor,
-                            cursor: row.id !== tab90D ? "pointer" : "default",
-                            fontWeight: row.isTotal || row.isSubtotal ? 700 : 500,
-                          }}
-                        >
-                          <td style={{ padding: "11px 16px" }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                              <span style={{ width: 8, height: 8, borderRadius: "50%", background: row.isTotal ? "#7FD9BE" : row.color, flexShrink: 0 }} />
-                              <span>{row.nombre}</span>
-                            </div>
-                          </td>
-                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums" }}>
-                            {formatVal(c.saldoInicialTotal)}
-                          </td>
-                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: row.isTotal ? "#86EFAC" : tokens.positive }}>
-                            {formatVal(c.totalIngresos)}
-                          </td>
-                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: row.isTotal ? "#FCA5A5" : tokens.negative }}>
-                            {formatVal(c.totalEgresos)}
-                          </td>
-                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.posicionNeta >= 0 ? (row.isTotal ? "#86EFAC" : tokens.positive) : (row.isTotal ? "#FCA5A5" : tokens.negative) }}>
-                            {formatVal(c.posicionNeta)}
-                          </td>
-                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.saldoFinal >= 0 ? rowColor : (row.isTotal ? "#FCA5A5" : tokens.negative) }}>
-                            {formatVal(c.saldoFinal)}
-                          </td>
-                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontSize: 11.5, color: c.primerQuiebre ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
-                            {c.primerQuiebre ? formatDateShort(c.primerQuiebre) : "Sin quiebre"}
-                          </td>
-                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.primerQuiebre ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
-                            {c.primerQuiebre ? formatVal(c.importeQuiebre) : formatVal(0)}
-                          </td>
-                          <td style={{ padding: "11px 16px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.necesidadFinanciamiento > 0 ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
-                            {c.necesidadFinanciamiento > 0 ? formatVal(c.necesidadFinanciamiento) : formatVal(0)}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {/* GRÁFICO EVOLUCIÓN DIARIA 90D */}
+          {/* GRÁFICO EVOLUCIÓN DIARIA 90D (PRIMERO EL GRÁFICO, LUEGO LA TABLA) */}
           <div style={{ background: tokens.surface, border: `1px solid ${tokens.rule}`, borderRadius: 10, padding: "18px 20px", display: "flex", flexDirection: "column", gap: 14 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 12 }}>
               <div>
@@ -1136,6 +1040,8 @@ export default function CashflowPorProyectoTab({
                     ? `Flujo Diario de Ingresos vs Egresos · ${active90DEntity?.nombre || ""}`
                     : tab90D === "consolidado"
                     ? "Evolución Diaria de Caja · Consolidado vs Cash Link vs Cash Proyectos"
+                    : tab90D === "proyectos"
+                    ? "Evolución Diaria de Caja · Cash Proyectos vs Boulevard, Neuquén y #300 T3-T4"
                     : `Evolución Diaria de Saldo Acumulado · ${active90DEntity?.nombre || ""}`}
                 </h3>
                 <div style={{ fontSize: 12, color: tokens.textMuted, marginTop: 2 }}>
@@ -1338,6 +1244,46 @@ export default function CashflowPorProyectoTab({
                           activeDot={{ r: 4 }}
                         />
                       </>
+                    ) : tab90D === "proyectos" ? (
+                      <>
+                        <Area
+                          type="monotone"
+                          dataKey="proySaldo"
+                          name="Subtotal Cash Proyectos"
+                          stroke={tokens.ink}
+                          strokeWidth={2.6}
+                          fill="url(#splitSaldo90DFill)"
+                          dot={false}
+                          activeDot={{ r: 4.5, fill: tokens.ink, stroke: "#fff", strokeWidth: 2 }}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey="blvSaldo"
+                          name="Boulevard"
+                          stroke="#B8862A"
+                          strokeWidth={1.9}
+                          dot={false}
+                          activeDot={{ r: 3.5 }}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey="nqnSaldo"
+                          name="Neuquén"
+                          stroke="#0E7C66"
+                          strokeWidth={1.9}
+                          dot={false}
+                          activeDot={{ r: 3.5 }}
+                        />
+                        <Line
+                          type="monotone"
+                          dataKey="t300Saldo"
+                          name="#300 T3-T4"
+                          stroke="#3B82F6"
+                          strokeWidth={1.9}
+                          dot={false}
+                          activeDot={{ r: 3.5 }}
+                        />
+                      </>
                     ) : (
                       <Area
                         type="monotone"
@@ -1355,7 +1301,7 @@ export default function CashflowPorProyectoTab({
                   {chartMode90D === "saldo" && chartMeta90D.breakPoint && (
                     <ReferenceDot
                       x={chartMeta90D.breakPoint.label}
-                      y={tab90D === "consolidado" ? chartMeta90D.breakPoint.consSaldo : chartMeta90D.breakPoint.saldo}
+                      y={tab90D === "consolidado" ? chartMeta90D.breakPoint.consSaldo : tab90D === "proyectos" ? chartMeta90D.breakPoint.proySaldo : chartMeta90D.breakPoint.saldo}
                       r={5}
                       fill={tokens.negative}
                       stroke="#FFFFFF"
@@ -1448,6 +1394,102 @@ export default function CashflowPorProyectoTab({
               </div>
             </div>
           </div>
+
+          {/* TABLA RESUMEN DE LAS ENTIDADES DENTRO DEL CONSOLIDADO O CASH PROYECTOS */}
+          {(tab90D === "consolidado" || tab90D === "proyectos") && (
+            <div style={{ background: tokens.surface, border: `1px solid ${tokens.rule}`, borderRadius: 10, overflow: "hidden" }}>
+              <div style={{ padding: "13px 18px", borderBottom: `1px solid ${tokens.rule}`, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontFamily: tokens.fontDisplay, fontSize: 16.5, fontWeight: 600, color: tokens.ink }}>
+                    {tab90D === "consolidado"
+                      ? "Desglose Consolidado 90D · Cash Link + Cash Proyectos"
+                      : "Desglose Cash Proyectos (Boulevard + Neuquén + #300 T3-T4)"}
+                  </h2>
+                  <div style={{ fontSize: 12, color: tokens.textMuted, marginTop: 2 }}>
+                    Hacé clic en cualquier entidad para editar sus días o rubros; el consolidado se recalcula al instante.
+                  </div>
+                </div>
+              </div>
+
+              <div className="table-scroll" style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                  <thead>
+                    <tr style={{ background: "#F6F7F4", borderBottom: `1px solid ${tokens.ruleStrong}`, color: tokens.textMuted, textTransform: "uppercase", fontSize: 10.5, letterSpacing: "0.4px" }}>
+                      <th style={{ padding: "10px 16px", textAlign: "left", fontWeight: 700 }}>Entidad / Bloque</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Saldo Inicial</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Ingresos 90D</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Egresos 90D</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Posición 90D</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Saldo Final</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Día de Quiebre</th>
+                      <th style={{ padding: "10px 12px", textAlign: "right", fontWeight: 700 }}>Importe de Quiebre</th>
+                      <th style={{ padding: "10px 16px", textAlign: "right", fontWeight: 700 }}>Necesidad Financiamiento</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {[
+                      ...(tab90D === "consolidado" ? [{ id: "cash_link", nombre: "Cash Link (Grupo Link)", color: "#0E1524", isLink: true }] : []),
+                      { id: "boulevard", nombre: "Boulevard", color: "#B8862A" },
+                      { id: "neuquen", nombre: "Neuquén", color: "#0E7C66" },
+                      { id: "300_t3_t4", nombre: "#300 T3-T4", color: "#3B82F6" },
+                      { id: "proyectos", nombre: "Subtotal Cash Proyectos", color: tokens.gold, isSubtotal: true },
+                      ...(tab90D === "consolidado" ? [{ id: "consolidado", nombre: "Consolidado Grupo (Link + Proyectos)", color: tokens.ink, isTotal: true }] : []),
+                    ].map((row) => {
+                      const c = calcs90D[row.id];
+                      const rowBg = row.isTotal ? tokens.ink : row.isSubtotal ? "#F4F6F1" : "#FFFFFF";
+                      const rowColor = row.isTotal ? "#FFFFFF" : tokens.ink;
+                      return (
+                        <tr
+                          key={row.id}
+                          onClick={() => {
+                            if (row.id !== tab90D) setTab90D(row.id);
+                          }}
+                          style={{
+                            borderBottom: `1px solid ${tokens.rule}`,
+                            background: rowBg,
+                            color: rowColor,
+                            cursor: row.id !== tab90D ? "pointer" : "default",
+                            fontWeight: row.isTotal || row.isSubtotal ? 700 : 500,
+                          }}
+                        >
+                          <td style={{ padding: "11px 16px" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                              <span style={{ width: 8, height: 8, borderRadius: "50%", background: row.isTotal ? "#7FD9BE" : row.color, flexShrink: 0 }} />
+                              <span>{row.nombre}</span>
+                            </div>
+                          </td>
+                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums" }}>
+                            {formatVal(c.saldoInicialTotal)}
+                          </td>
+                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: row.isTotal ? "#86EFAC" : tokens.positive }}>
+                            {formatVal(c.totalIngresos)}
+                          </td>
+                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: row.isTotal ? "#FCA5A5" : tokens.negative }}>
+                            {formatVal(c.totalEgresos)}
+                          </td>
+                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.posicionNeta >= 0 ? (row.isTotal ? "#86EFAC" : tokens.positive) : (row.isTotal ? "#FCA5A5" : tokens.negative) }}>
+                            {formatVal(c.posicionNeta)}
+                          </td>
+                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.saldoFinal >= 0 ? rowColor : (row.isTotal ? "#FCA5A5" : tokens.negative) }}>
+                            {formatVal(c.saldoFinal)}
+                          </td>
+                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontSize: 11.5, color: c.primerQuiebre ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
+                            {c.primerQuiebre ? formatDateShort(c.primerQuiebre) : "Sin quiebre"}
+                          </td>
+                          <td style={{ padding: "11px 12px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.primerQuiebre ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
+                            {c.primerQuiebre ? formatVal(c.importeQuiebre) : formatVal(0)}
+                          </td>
+                          <td style={{ padding: "11px 16px", textAlign: "right", fontFamily: tokens.fontMono, fontVariantNumeric: "tabular-nums", color: c.necesidadFinanciamiento > 0 ? (row.isTotal ? "#FCA5A5" : tokens.negative) : (row.isTotal ? "#86EFAC" : tokens.positive) }}>
+                            {c.necesidadFinanciamiento > 0 ? formatVal(c.necesidadFinanciamiento) : formatVal(0)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {/* MATRIZ 90D: SI ESTÁ EN CONSOLIDADO RENDERIZA LOS 3 BLOQUES (LINK + PROYECTOS + CONSOLIDADO GRUPO) */}
           {tab90D === "consolidado" ? (
